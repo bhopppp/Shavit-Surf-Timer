@@ -1496,17 +1496,17 @@ void AddPaint(int client, float pos[3], int paint = 0, int size = 0)
 
     if (gB_PaintToAll[client])
     {
-        TE_SetupWorldDecal(pos, gI_Sprites[paint - 1][size]);
+        TE_SetupPaintDecal(pos, gI_Sprites[paint - 1][size]);
         TE_SendToAll();
     }
     else
     {
-        TE_SetupWorldDecal(pos, gI_Sprites[paint - 1][size]);
+        TE_SetupPaintDecal(pos, gI_Sprites[paint - 1][size]);
         TE_SendToClient(client);
 
         if (gI_Partner[client] != 0)
         {
-            TE_SetupWorldDecal(pos, gI_Sprites[paint - 1][size]);
+            TE_SetupPaintDecal(pos, gI_Sprites[paint - 1][size]);
             TE_SendToClient(gI_Partner[client]);
         }
     }
@@ -1615,7 +1615,7 @@ void EracePaint(int client, float pos[3], int size = 0)
         RedrawPaints(client);
     }
 
-    TE_SetupWorldDecal(pos, gI_Eraser[size]);
+    TE_SetupPaintDecal(pos, gI_Eraser[size]);
     TE_SendToClient(client);
 }
 
@@ -1626,6 +1626,68 @@ int PrecachePaint(char[] filename)
     AddFileToDownloadsTable(tmpPath);
 
     return PrecacheDecal(filename, true);
+}
+
+// "World Decal" only reaches world brushes. Static props are reported by traces as the world
+// (entity 0) with hitbox = static prop index + 1; for those send a "Projected Decal" instead:
+// the client traces it again and hands static prop hits to the static prop manager.
+stock void TE_SetupPaintDecal(const float pos[3], int index)
+{
+    float dir[3];
+    if (!GetStaticPropSurfaceDir(pos, dir))
+    {
+        TE_SetupWorldDecal(pos, index);
+        return;
+    }
+
+    float start[3], angles[3];
+    for (int i = 0; i < 3; i++)
+    {
+        start[i] = pos[i] - dir[i] * 8.0;
+    }
+    GetVectorAngles(dir, angles);
+
+    TE_Start("Projected Decal");
+    TE_WriteVector("m_vecOrigin", start);
+    TE_WriteAngles("m_angRotation", angles);
+    TE_WriteFloat("m_flDistance", 16.0);
+    TE_WriteNum("m_nIndex", index);
+}
+
+// Checks whether pos lies on a static prop with short traces through pos along the axes.
+// On a hit, dir is the projection direction (into the surface, along its normal).
+stock bool GetStaticPropSurfaceDir(const float pos[3], float dir[3])
+{
+    float axes[6][3] = { {0.0, 0.0, -1.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0} };
+    float start[3], end[3], hit[3];
+
+    for (int a = 0; a < sizeof(axes); a++)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            start[i] = pos[i] - axes[a][i] * 2.0;
+            end[i] = pos[i] + axes[a][i] * 2.0;
+        }
+
+        TR_TraceRayFilter(start, end, MASK_SHOT, RayType_EndPoint, TraceEntityFilterPlayer);
+
+        if (!TR_DidHit() || TR_StartSolid() || TR_GetEntityIndex() != 0 || TR_GetHitBoxIndex() <= 0)
+        {
+            continue;
+        }
+
+        TR_GetEndPosition(hit);
+        if (GetVectorDistance(hit, pos) > 0.5)
+        {
+            continue;
+        }
+
+        TR_GetPlaneNormal(null, dir);
+        NegateVector(dir);
+        return true;
+    }
+
+    return false;
 }
 
 stock void TE_SetupWorldDecal(const float vecOrigin[3], int index)
