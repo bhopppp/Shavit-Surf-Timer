@@ -215,7 +215,7 @@ public void
     gCV_PingDuration          = new Convar("shavit_mark_pingduration", "4.0", "The duration time (in seconds) of ping marks\n 0.0 - Until next ping marks created", 0, true, 0.0, true, 20.0);
     gCV_PingInterval          = new Convar("shavit_mark_pinginterval", "0.5", "The minimum time interval (in seconds) between two ping marks", 0, true, 0.1, true, 5.0);
     gCV_PaintSaveLoadCooldown = new Convar("shavit_mark_save_load_cooldown", "5.0", "Cooldown in seconds for saving/loading paints.", 0, true, 0.0);
-    gCV_PaintNonSolid         = new Convar("shavit_mark_paint_nonsolid", "1", "Allow painting on non-solid entities and static props without collision", 0, true, 0.0, true, 1.0);
+    gCV_PaintNonSolid         = new Convar("shavit_mark_paint_nonsolid", "1", "Allow painting on non-solid entities, static props and world surfaces without collision", 0, true, 0.0, true, 1.0);
     Convar.AutoExecConfig();
 
     gCV_PingInterval.AddChangeHook(OnConVarChanged);
@@ -386,6 +386,7 @@ public void OnConVarChanged(ConVar convar, const char[] oldValue, const char[] n
 public void OnMapStart()
 {
     LoadNonSolidStaticProps();
+    LoadVisualWorld();
 
     // Clear paint data for all clients on map change
     for (int i = 1; i <= MaxClients; i++)
@@ -1674,6 +1675,8 @@ enum PaintSurface
 //   server nor on the client), but an "Entity Decal" addressed to the world with hitbox = static prop
 //   index + 1 is handed to the static prop directly. The prop is found in the plugin's own copy of the
 //   props' visual triangles (LoadNonSolidStaticProps).
+// - world surfaces without collision: found with a visual trace (TraceVisualWorld), then a plain "World
+//   Decal" - the engine places world decals by position, collision does not matter there.
 // Only pos is needed, so redrawn and loaded paints find their surface the same way.
 stock void TE_SetupPaintDecal(const float pos[3], int index)
 {
@@ -1942,6 +1945,7 @@ stock bool TracePaint(int client, float pos[3])
     GetClientEyeAngles(client, angles);
     GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
     TraceNonSolidStaticProps(eye, fwd, best, pos);
+    TraceVisualWorld(eye, fwd, GetVectorDistance(eye, pos) - 0.5, pos);    // world surfaces without collision
 
     return true;
 }
@@ -2768,6 +2772,657 @@ stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitb
     }
 
     return found;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Non-solid world surfaces
+//
+// World faces without collision (displacements with collision disabled, brushes made non-solid) are not
+// hit by traces. The plugin keeps the drawable world faces (world model, BSP tree) and the displacement
+// triangles and traces the eye ray against them visually. A hit closer than the normal trace is painted
+// with a "World Decal" like any world surface, so redrawn and loaded paints need nothing extra.
+// ---------------------------------------------------------------------------------------------------
+
+#define VW_SKIP_SURF_FLAGS  0x03CE   // sky2d, sky, warp, trigger, nodraw, hint, skip
+
+ArrayList g_hVWPlanes;       // nx, ny, nz, dist
+ArrayList g_hVWNodes;        // planenum, child 0, child 1
+ArrayList g_hVWLeafs;        // first leaf face, leaf face count
+ArrayList g_hVWLeafFaces;    // face index
+ArrayList g_hVWFaces;        // per face: nx, ny, nz, dist (facing out), first vertex, vertex count (0 = skip)
+ArrayList g_hVWFaceVerts;    // x, y, z
+ArrayList g_hVWDispBounds;   // mins, maxs, first triangle, triangle count
+ArrayList g_hVWDispTris;     // v0, v1, v2, normal
+
+float     gF_VWStart[3];
+float     gF_VWDir[3];
+float     gF_VWBest;
+
+void FreeVisualWorld()
+{
+    delete g_hVWPlanes;
+    delete g_hVWNodes;
+    delete g_hVWLeafs;
+    delete g_hVWLeafFaces;
+    delete g_hVWFaces;
+    delete g_hVWFaceVerts;
+    delete g_hVWDispBounds;
+    delete g_hVWDispTris;
+}
+
+stock bool VWLump(File bsp, int lump, int &ofs, int &len, int &version)
+{
+    bsp.Seek(8 + 16 * lump, SEEK_SET);
+    bsp.ReadInt32(ofs);
+    bsp.ReadInt32(len);
+    bsp.ReadInt32(version);
+    return len > 0;
+}
+
+void LoadVisualWorld()
+{
+    FreeVisualWorld();
+
+    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
+    GetCurrentMap(sMap, sizeof(sMap));
+    FormatEx(sPath, sizeof(sPath), "maps/%s.bsp", sMap);
+
+    File bsp = OpenFile(sPath, "rb", true);
+    if (bsp == null)
+    {
+        return;
+    }
+
+    int ident, ofs, len, ver;
+    bsp.ReadInt32(ident);
+
+    if (ident != 0x50534256)
+    {
+        delete bsp;
+        return;
+    }
+
+    // planes (1)
+    VWLump(bsp, 1, ofs, len, ver);
+    g_hVWPlanes = new ArrayList(4);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 20; i++)
+    {
+        float normal[3], plane[4];
+        int   raw, type;
+        ReadFloat3(bsp, normal);
+        bsp.ReadInt32(raw);
+        bsp.ReadInt32(type);
+        plane[0] = normal[0];
+        plane[1] = normal[1];
+        plane[2] = normal[2];
+        plane[3] = view_as<float>(raw);
+        g_hVWPlanes.PushArray(plane);
+    }
+
+    // vertices (3), edges (12), surfedges (13)
+    ArrayList verts = new ArrayList(3);
+    VWLump(bsp, 3, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 12; i++)
+    {
+        float v[3];
+        ReadFloat3(bsp, v);
+        verts.PushArray(v);
+    }
+
+    ArrayList edges = new ArrayList(2);
+    VWLump(bsp, 12, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 4; i++)
+    {
+        int e[2];
+        bsp.ReadUint16(e[0]);
+        bsp.ReadUint16(e[1]);
+        edges.PushArray(e);
+    }
+
+    ArrayList surfedges = new ArrayList();
+    VWLump(bsp, 13, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 4; i++)
+    {
+        int se;
+        bsp.ReadInt32(se);
+        surfedges.Push(se);
+    }
+
+    // texinfo flags (6)
+    ArrayList texflags = new ArrayList();
+    VWLump(bsp, 6, ofs, len, ver);
+
+    for (int i = 0; i < len / 72; i++)
+    {
+        int flags;
+        bsp.Seek(ofs + 72 * i + 64, SEEK_SET);
+        bsp.ReadInt32(flags);
+        texflags.Push(flags);
+    }
+
+    // world model faces (14)
+    int worldFirst = 0, worldCount = 0;
+    if (VWLump(bsp, 14, ofs, len, ver))
+    {
+        bsp.Seek(ofs + 40, SEEK_SET);
+        bsp.ReadInt32(worldFirst);
+        bsp.ReadInt32(worldCount);
+    }
+
+    // faces (7): drawable world faces as polygons, displacement base faces kept for the corners
+    VWLump(bsp, 7, ofs, len, ver);
+    int faceCount = len / 56;
+    int faceOfs   = ofs;
+
+    g_hVWFaces     = new ArrayList(6);
+    g_hVWFaceVerts = new ArrayList(3);
+
+    for (int i = 0; i < faceCount; i++)
+    {
+        int planenum, side, firstedge, numedges, texinfo, dispinfo;
+        bsp.Seek(faceOfs + 56 * i, SEEK_SET);
+        bsp.ReadUint16(planenum);
+        bsp.ReadUint8(side);
+        bsp.Seek(faceOfs + 56 * i + 4, SEEK_SET);
+        bsp.ReadInt32(firstedge);
+        bsp.ReadInt16(numedges);
+        bsp.ReadInt16(texinfo);
+        bsp.ReadInt16(dispinfo);
+
+        float face[6];
+        bool  draw = (i >= worldFirst && i < worldFirst + worldCount && dispinfo == -1 && texinfo >= 0 &&
+                      texinfo < texflags.Length && !(texflags.Get(texinfo) & VW_SKIP_SURF_FLAGS) &&
+                      planenum < g_hVWPlanes.Length && numedges >= 3);
+
+        if (draw)
+        {
+            float plane[4];
+            g_hVWPlanes.GetArray(planenum, plane);
+
+            float sign = side ? -1.0 : 1.0;
+            face[0]    = plane[0] * sign;
+            face[1]    = plane[1] * sign;
+            face[2]    = plane[2] * sign;
+            face[3]    = plane[3] * sign;
+            face[4]    = float(g_hVWFaceVerts.Length);
+            face[5]    = float(numedges);
+
+            for (int k = firstedge; k < firstedge + numedges; k++)
+            {
+                int se = surfedges.Get(k), e[2];
+                float v[3];
+                edges.GetArray(se >= 0 ? se : -se, e);
+                verts.GetArray(se >= 0 ? e[0] : e[1], v);
+                g_hVWFaceVerts.PushArray(v);
+            }
+        }
+
+        g_hVWFaces.PushArray(face);
+    }
+
+    // BSP tree: nodes (5), leafs (10), leaf faces (16)
+    g_hVWNodes = new ArrayList(3);
+    VWLump(bsp, 5, ofs, len, ver);
+
+    for (int i = 0; i < len / 32; i++)
+    {
+        int node[3];
+        bsp.Seek(ofs + 32 * i, SEEK_SET);
+        bsp.ReadInt32(node[0]);
+        bsp.ReadInt32(node[1]);
+        bsp.ReadInt32(node[2]);
+        g_hVWNodes.PushArray(node);
+    }
+
+    g_hVWLeafs = new ArrayList(2);
+    VWLump(bsp, 10, ofs, len, ver);
+    int leafSize = (ver == 0) ? 56 : 32;
+
+    for (int i = 0; i < len / leafSize; i++)
+    {
+        int leaf[2];
+        bsp.Seek(ofs + leafSize * i + 20, SEEK_SET);
+        bsp.ReadUint16(leaf[0]);
+        bsp.ReadUint16(leaf[1]);
+        g_hVWLeafs.PushArray(leaf);
+    }
+
+    g_hVWLeafFaces = new ArrayList();
+    VWLump(bsp, 16, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 2; i++)
+    {
+        int face;
+        bsp.ReadUint16(face);
+        g_hVWLeafFaces.Push(face);
+    }
+
+    // displacements: info (26), vertices (33)
+    g_hVWDispBounds = new ArrayList(8);
+    g_hVWDispTris   = new ArrayList(NS_TRI_BLOCK);
+
+    int dispOfs, dispLen, vertOfs, vertLen;
+    VWLump(bsp, 26, dispOfs, dispLen, ver);
+    VWLump(bsp, 33, vertOfs, vertLen, ver);
+
+    for (int i = 0; i < dispLen / 176; i++)
+    {
+        float start[3];
+        int   vertStart, power, mapFace;
+        bsp.Seek(dispOfs + 176 * i, SEEK_SET);
+        ReadFloat3(bsp, start);
+        bsp.ReadInt32(vertStart);
+        bsp.Seek(dispOfs + 176 * i + 20, SEEK_SET);
+        bsp.ReadInt32(power);
+        bsp.Seek(dispOfs + 176 * i + 36, SEEK_SET);
+        bsp.ReadUint16(mapFace);
+
+        if (power < 2 || power > 4 || mapFace >= faceCount)
+        {
+            continue;
+        }
+
+        // base face corners, rotated so that corner 0 is the start position
+        int planenum, side, firstedge, numedges, texinfo;
+        bsp.Seek(faceOfs + 56 * mapFace, SEEK_SET);
+        bsp.ReadUint16(planenum);
+        bsp.ReadUint8(side);
+        bsp.Seek(faceOfs + 56 * mapFace + 4, SEEK_SET);
+        bsp.ReadInt32(firstedge);
+        bsp.ReadInt16(numedges);
+        bsp.ReadInt16(texinfo);
+
+        if (numedges != 4 || (texinfo >= 0 && texinfo < texflags.Length && (texflags.Get(texinfo) & VW_SKIP_SURF_FLAGS)))
+        {
+            continue;
+        }
+
+        float corner[4][3];
+        int   first = 0;
+        float bestDist = -1.0;
+
+        for (int k = 0; k < 4; k++)
+        {
+            int se = surfedges.Get(firstedge + k), e[2];
+            edges.GetArray(se >= 0 ? se : -se, e);
+            verts.GetArray(se >= 0 ? e[0] : e[1], corner[k]);
+
+            float dist = GetVectorDistance(corner[k], start, true);
+            if (bestDist < 0.0 || dist < bestDist)
+            {
+                bestDist = dist;
+                first    = k;
+            }
+        }
+
+        float c[4][3];
+        for (int k = 0; k < 4; k++)
+        {
+            for (int a = 0; a < 3; a++)
+            {
+                c[k][a] = corner[(first + k) % 4][a];
+            }
+        }
+
+        float plane[4], faceNormal[3];
+        g_hVWPlanes.GetArray(planenum, plane);
+        for (int a = 0; a < 3; a++)
+        {
+            faceNormal[a] = side ? -plane[a] : plane[a];
+        }
+
+        // displaced grid: row i along corner 0 -> 3, column j along corner 0 -> 1
+        int n = (1 << power) + 1;
+        ArrayList grid = new ArrayList(3);
+        bsp.Seek(vertOfs + 20 * vertStart, SEEK_SET);
+
+        for (int row = 0; row < n; row++)
+        {
+            float e0[3], e1[3];
+            for (int a = 0; a < 3; a++)
+            {
+                e0[a] = c[0][a] + (c[3][a] - c[0][a]) * row / (n - 1);
+                e1[a] = c[1][a] + (c[2][a] - c[1][a]) * row / (n - 1);
+            }
+
+            for (int col = 0; col < n; col++)
+            {
+                float vec[3], p[3];
+                int   raw;
+                ReadFloat3(bsp, vec);
+                bsp.ReadInt32(raw);
+                float dist = view_as<float>(raw);
+                bsp.ReadInt32(raw);
+
+                for (int a = 0; a < 3; a++)
+                {
+                    p[a] = e0[a] + (e1[a] - e0[a]) * col / (n - 1) + vec[a] * dist;
+                }
+
+                grid.PushArray(p);
+            }
+        }
+
+        float bounds[8];
+        for (int a = 0; a < 3; a++)
+        {
+            bounds[a]     = 999999.0;
+            bounds[3 + a] = -999999.0;
+        }
+
+        bounds[6] = float(g_hVWDispTris.Length);
+
+        for (int row = 0; row < n - 1; row++)
+        {
+            for (int col = 0; col < n - 1; col++)
+            {
+                AddDispTriangle(grid, faceNormal, row * n + col, row * n + col + 1, (row + 1) * n + col + 1, bounds);
+                AddDispTriangle(grid, faceNormal, row * n + col, (row + 1) * n + col + 1, (row + 1) * n + col, bounds);
+            }
+        }
+
+        bounds[7] = float(g_hVWDispTris.Length) - bounds[6];
+
+        for (int a = 0; a < 3; a++)
+        {
+            bounds[a]     -= 1.0;
+            bounds[3 + a] += 1.0;
+        }
+
+        g_hVWDispBounds.PushArray(bounds);
+        delete grid;
+    }
+
+    delete verts;
+    delete edges;
+    delete surfedges;
+    delete texflags;
+    delete bsp;
+}
+
+void AddDispTriangle(ArrayList grid, const float faceNormal[3], int i0, int i1, int i2, float bounds[8])
+{
+    float tri[NS_TRI_BLOCK], p0[3], p1[3], p2[3];
+    grid.GetArray(i0, p0);
+    grid.GetArray(i1, p1);
+    grid.GetArray(i2, p2);
+
+    float e1[3], e2[3], normal[3];
+    SubtractVectors(p1, p0, e1);
+    SubtractVectors(p2, p0, e2);
+    GetVectorCrossProduct(e1, e2, normal);
+
+    if (NormalizeVector(normal, normal) < 0.000001)
+    {
+        return;
+    }
+
+    if (GetVectorDotProduct(normal, faceNormal) < 0.0)    // face the same way as the base face
+    {
+        NegateVector(normal);
+
+        for (int a = 0; a < 3; a++)
+        {
+            float tmp = p1[a];
+            p1[a]     = p2[a];
+            p2[a]     = tmp;
+        }
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        tri[a]     = p0[a];
+        tri[3 + a] = p1[a];
+        tri[6 + a] = p2[a];
+        tri[9 + a] = normal[a];
+
+        float lo = p0[a] < p1[a] ? p0[a] : p1[a];
+        lo       = lo < p2[a] ? lo : p2[a];
+        float hi = p0[a] > p1[a] ? p0[a] : p1[a];
+        hi       = hi > p2[a] ? hi : p2[a];
+
+        if (lo < bounds[a]) bounds[a] = lo;
+        if (hi > bounds[3 + a]) bounds[3 + a] = hi;
+    }
+
+    g_hVWDispTris.PushArray(tri);
+}
+
+// Visual trace against the world faces and displacements; pos is replaced when something is hit closer than
+// maxDist. Only surfaces facing the ray count.
+stock bool TraceVisualWorld(const float start[3], const float dir[3], float maxDist, float pos[3])
+{
+    if (g_hVWNodes == null || g_hVWNodes.Length == 0)
+    {
+        return false;
+    }
+
+    gF_VWBest = maxDist;
+    for (int a = 0; a < 3; a++)
+    {
+        gF_VWStart[a] = start[a];
+        gF_VWDir[a]   = dir[a];
+    }
+
+    TraceVWNode(0, 0.0, maxDist);
+    TraceVWDisps();
+
+    if (gF_VWBest >= maxDist)
+    {
+        return false;
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        pos[a] = start[a] + dir[a] * gF_VWBest;
+    }
+
+    return true;
+}
+
+void TraceVWNode(int node, float t0, float t1)
+{
+    if (t0 > gF_VWBest)
+    {
+        return;
+    }
+
+    if (node < 0)
+    {
+        TraceVWLeaf(-1 - node);
+        return;
+    }
+
+    int   data[3];
+    float plane[4];
+    g_hVWNodes.GetArray(node, data);
+    g_hVWPlanes.GetArray(data[0], plane);
+
+    float d0 = (gF_VWStart[0] + gF_VWDir[0] * t0) * plane[0] + (gF_VWStart[1] + gF_VWDir[1] * t0) * plane[1] + (gF_VWStart[2] + gF_VWDir[2] * t0) * plane[2] - plane[3];
+    float d1 = (gF_VWStart[0] + gF_VWDir[0] * t1) * plane[0] + (gF_VWStart[1] + gF_VWDir[1] * t1) * plane[1] + (gF_VWStart[2] + gF_VWDir[2] * t1) * plane[2] - plane[3];
+
+    if (d0 >= 0.0 && d1 >= 0.0)
+    {
+        TraceVWNode(data[1], t0, t1);
+    }
+    else if (d0 < 0.0 && d1 < 0.0)
+    {
+        TraceVWNode(data[2], t0, t1);
+    }
+    else
+    {
+        float tm   = t0 + (t1 - t0) * d0 / (d0 - d1);
+        int   near = d0 >= 0.0 ? data[1] : data[2];
+        int   far  = d0 >= 0.0 ? data[2] : data[1];
+
+        TraceVWNode(near, t0, tm);
+        TraceVWNode(far, tm, t1);
+    }
+}
+
+void TraceVWLeaf(int leaf)
+{
+    if (leaf < 0 || leaf >= g_hVWLeafs.Length)
+    {
+        return;
+    }
+
+    int data[2];
+    g_hVWLeafs.GetArray(leaf, data);
+
+    for (int k = data[0]; k < data[0] + data[1] && k < g_hVWLeafFaces.Length; k++)
+    {
+        int face = g_hVWLeafFaces.Get(k);
+        if (face >= g_hVWFaces.Length)
+        {
+            continue;
+        }
+
+        float info[6];
+        g_hVWFaces.GetArray(face, info);
+
+        int count = RoundToFloor(info[5]);
+        if (count < 3)
+        {
+            continue;
+        }
+
+        float den = info[0] * gF_VWDir[0] + info[1] * gF_VWDir[1] + info[2] * gF_VWDir[2];
+        if (den >= -0.000001)
+        {
+            continue;    // back-facing or parallel
+        }
+
+        float t = (info[3] - (info[0] * gF_VWStart[0] + info[1] * gF_VWStart[1] + info[2] * gF_VWStart[2])) / den;
+        if (t <= 0.0 || t >= gF_VWBest)
+        {
+            continue;
+        }
+
+        float p[3];
+        for (int a = 0; a < 3; a++)
+        {
+            p[a] = gF_VWStart[a] + gF_VWDir[a] * t;
+        }
+
+        int  first  = RoundToFloor(info[4]);
+        bool inside = true;
+
+        for (int i = 0; i < count && inside; i++)
+        {
+            float va[3], vb[3];
+            g_hVWFaceVerts.GetArray(first + i, va);
+            g_hVWFaceVerts.GetArray(first + (i + 1) % count, vb);
+
+            float ex = vb[0] - va[0], ey = vb[1] - va[1], ez = vb[2] - va[2];
+            float rx = p[0] - va[0], ry = p[1] - va[1], rz = p[2] - va[2];
+            float cx = ey * rz - ez * ry, cy = ez * rx - ex * rz, cz = ex * ry - ey * rx;
+
+            inside = (cx * info[0] + cy * info[1] + cz * info[2] >= -0.01);
+        }
+
+        if (inside)
+        {
+            gF_VWBest = t;
+        }
+    }
+}
+
+void TraceVWDisps()
+{
+    float bounds[8], tri[NS_TRI_BLOCK];
+
+    for (int i = 0; i < g_hVWDispBounds.Length; i++)
+    {
+        g_hVWDispBounds.GetArray(i, bounds);
+
+        float tNear = 0.0, tFar = gF_VWBest;
+        bool  miss  = false;
+
+        for (int a = 0; a < 3 && !miss; a++)
+        {
+            if (FloatAbs(gF_VWDir[a]) < 0.000001)
+            {
+                miss = (gF_VWStart[a] < bounds[a] || gF_VWStart[a] > bounds[3 + a]);
+                continue;
+            }
+
+            float t1 = (bounds[a] - gF_VWStart[a]) / gF_VWDir[a];
+            float t2 = (bounds[3 + a] - gF_VWStart[a]) / gF_VWDir[a];
+
+            if (t1 > t2)
+            {
+                float tmp = t1;
+                t1        = t2;
+                t2        = tmp;
+            }
+
+            if (t1 > tNear) tNear = t1;
+            if (t2 < tFar) tFar = t2;
+
+            miss = (tNear > tFar);
+        }
+
+        if (miss)
+        {
+            continue;
+        }
+
+        int first = RoundToFloor(bounds[6]), count = RoundToFloor(bounds[7]);
+
+        for (int k = first; k < first + count; k++)
+        {
+            g_hVWDispTris.GetArray(k, tri);
+
+            if (tri[9] * gF_VWDir[0] + tri[10] * gF_VWDir[1] + tri[11] * gF_VWDir[2] >= 0.0)
+            {
+                continue;
+            }
+
+            float e1x = tri[3] - tri[0], e1y = tri[4] - tri[1], e1z = tri[5] - tri[2];
+            float e2x = tri[6] - tri[0], e2y = tri[7] - tri[1], e2z = tri[8] - tri[2];
+            float px = gF_VWDir[1] * e2z - gF_VWDir[2] * e2y, py = gF_VWDir[2] * e2x - gF_VWDir[0] * e2z, pz = gF_VWDir[0] * e2y - gF_VWDir[1] * e2x;
+            float det = e1x * px + e1y * py + e1z * pz;
+
+            if (FloatAbs(det) < 0.0000001)
+            {
+                continue;
+            }
+
+            float inv = 1.0 / det;
+            float tx = gF_VWStart[0] - tri[0], ty = gF_VWStart[1] - tri[1], tz = gF_VWStart[2] - tri[2];
+            float u = (tx * px + ty * py + tz * pz) * inv;
+
+            if (u < 0.0 || u > 1.0)
+            {
+                continue;
+            }
+
+            float qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+            float v = (gF_VWDir[0] * qx + gF_VWDir[1] * qy + gF_VWDir[2] * qz) * inv;
+
+            if (v < 0.0 || u + v > 1.0)
+            {
+                continue;
+            }
+
+            float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+
+            if (t > 0.0 && t < gF_VWBest)
+            {
+                gF_VWBest = t;
+            }
+        }
+    }
 }
 
 stock void TE_SetupWorldDecal(const float vecOrigin[3], int index)
