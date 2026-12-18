@@ -43,6 +43,18 @@
 #define PING_MODEL_PATH  "models/expert_zone/pingtool/pingtool.mdl"
 #define PING_SOUND_PATH  "expert_zone/pingtool/click.wav"
 
+// engine flags used to pick paintable entities (const.h)
+#define PAINT_EF_NODRAW          0x020
+#define PAINT_FSOLID_NOT_SOLID   0x0004
+#define PAINT_FSOLID_TRIGGER     0x0008
+#define PAINT_SOLID_NONE         0
+
+// non-solid static props (see LoadNonSolidStaticProps)
+#define NS_MAX_PROPS             4096
+#define NS_MAX_MODEL_TRIS        20000   // models above this are skipped
+#define NS_MAX_TOTAL_TRIS        200000  // all models of a map together
+#define NS_TRI_BLOCK             12      // v0, v1, v2, normal (model space)
+
 /* Colour name, file name */
 char gS_PaintColors[][][64] =    // Modify this to add/change colours
     {
@@ -143,6 +155,7 @@ Convar        gCV_AccessFlag;
 Convar        gCV_PingDuration;
 Convar        gCV_PingInterval;
 Convar        gCV_PaintSaveLoadCooldown;
+Convar        gCV_PaintNonSolid;
 
 /* DATABASE & SAVE */
 float         g_fLastSaveLoad[MAXPLAYERS + 1];
@@ -153,6 +166,17 @@ ArrayList     g_hPaintData[MAXPLAYERS + 1];
 ArrayList     g_hPendingPaints[MAXPLAYERS + 1];
 int           g_iPaintLoadOffset[MAXPLAYERS + 1];
 int           g_iConfirmAction[MAXPLAYERS + 1];
+
+int           gI_NSPropCount;
+int           gI_NSPropIndex[NS_MAX_PROPS];      // static prop index (decal hitbox = index + 1)
+int           gI_NSPropModel[NS_MAX_PROPS];      // index into g_hNSModelTris / g_hNSModelBounds
+float         gF_NSPropOrigin[NS_MAX_PROPS][3];
+float         gF_NSPropAxes[NS_MAX_PROPS][9];    // forward, left, up
+float         gF_NSPropCenter[NS_MAX_PROPS][3];  // bounding sphere
+float         gF_NSPropRadius[NS_MAX_PROPS];
+ArrayList     g_hNSModelTris;                    // per model: ArrayList of triangles, or 0
+ArrayList     g_hNSModelBounds;                  // per model: mins[3], maxs[3]
+int           gI_NSTriCount;
 
 enum struct PaintData
 {
@@ -191,6 +215,7 @@ public void
     gCV_PingDuration          = new Convar("shavit_mark_pingduration", "4.0", "The duration time (in seconds) of ping marks\n 0.0 - Until next ping marks created", 0, true, 0.0, true, 20.0);
     gCV_PingInterval          = new Convar("shavit_mark_pinginterval", "0.5", "The minimum time interval (in seconds) between two ping marks", 0, true, 0.1, true, 5.0);
     gCV_PaintSaveLoadCooldown = new Convar("shavit_mark_save_load_cooldown", "5.0", "Cooldown in seconds for saving/loading paints.", 0, true, 0.0);
+    gCV_PaintNonSolid         = new Convar("shavit_mark_paint_nonsolid", "1", "Allow painting on non-solid entities, static props and world surfaces without collision", 0, true, 0.0, true, 1.0);
     Convar.AutoExecConfig();
 
     gCV_PingInterval.AddChangeHook(OnConVarChanged);
@@ -360,6 +385,9 @@ public void OnConVarChanged(ConVar convar, const char[] oldValue, const char[] n
 
 public void OnMapStart()
 {
+    LoadNonSolidStaticProps();
+    LoadVisualWorld();
+
     // Clear paint data for all clients on map change
     for (int i = 1; i <= MaxClients; i++)
     {
@@ -505,7 +533,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
         }
 
         static float pos[3];
-        TraceEye(client, pos);
+        TracePaint(client, pos);
 
         // Dynamic spacing to prevent excessive stacking of large paints
         // Squared distances: Small(5^2=25), Medium(15^2=225), Large(40^2=1600)
@@ -1628,66 +1656,1773 @@ int PrecachePaint(char[] filename)
     return PrecacheDecal(filename, true);
 }
 
-// "World Decal" only reaches world brushes. Static props are reported by traces as the world
-// (entity 0) with hitbox = static prop index + 1; for those send a "Projected Decal" instead:
-// the client traces it again and hands static prop hits to the static prop manager.
+enum PaintSurface
+{
+    PaintSurface_World,
+    PaintSurface_StaticProp,
+    PaintSurface_Entity,
+    PaintSurface_NonSolidStaticProp
+}
+
+// "World Decal" only reaches world brushes, so the decal type follows the surface under pos:
+// - static props: traces report them as the world (entity 0) with hitbox = static prop index + 1. A
+//   "Projected Decal" is sent: the client traces it again and hands static prop hits to the static prop
+//   manager, so the decal is applied to the prop.
+// - entities (brush models and studio models): "Entity Decal" with the entity index. Brush
+//   models need the exact surface point, studio models get the decal projected onto their meshes along
+//   start -> origin. The decal follows the entity when it moves.
+// - non-solid static props: no trace reaches them (they are not in the spatial partition, neither on the
+//   server nor on the client), but an "Entity Decal" addressed to the world with hitbox = static prop
+//   index + 1 is handed to the static prop directly. The prop is found in the plugin's own copy of the
+//   props' visual triangles (LoadNonSolidStaticProps).
+// - world surfaces without collision: found with a visual trace (TraceVisualWorld), then a plain "World
+//   Decal" - the engine places world decals by position, collision does not matter there.
+// Only pos is needed, so redrawn and loaded paints find their surface the same way.
 stock void TE_SetupPaintDecal(const float pos[3], int index)
 {
     float dir[3];
-    if (!GetStaticPropSurfaceDir(pos, dir))
-    {
-        TE_SetupWorldDecal(pos, index);
-        return;
-    }
+    int   entity, hitbox;
 
-    float start[3], angles[3];
-    for (int i = 0; i < 3; i++)
+    switch (GetPaintSurface(pos, dir, entity, hitbox))
     {
-        start[i] = pos[i] - dir[i] * 8.0;
-    }
-    GetVectorAngles(dir, angles);
+        case PaintSurface_StaticProp:
+        {
+            float start[3], angles[3];
+            for (int i = 0; i < 3; i++)
+            {
+                start[i] = pos[i] - dir[i] * 8.0;
+            }
+            GetVectorAngles(dir, angles);
 
-    TE_Start("Projected Decal");
-    TE_WriteVector("m_vecOrigin", start);
-    TE_WriteAngles("m_angRotation", angles);
-    TE_WriteFloat("m_flDistance", 16.0);
-    TE_WriteNum("m_nIndex", index);
+            TE_Start("Projected Decal");
+            TE_WriteVector("m_vecOrigin", start);
+            TE_WriteAngles("m_angRotation", angles);
+            TE_WriteFloat("m_flDistance", 16.0);
+            TE_WriteNum("m_nIndex", index);
+        }
+        case PaintSurface_Entity:
+        {
+            float start[3];
+            for (int i = 0; i < 3; i++)
+            {
+                start[i] = pos[i] - dir[i] * 8.0;
+            }
+
+            TE_Start("Entity Decal");
+            TE_WriteVector("m_vecOrigin", pos);
+            TE_WriteVector("m_vecStart", start);
+            TE_WriteNum("m_nEntity", entity);
+            TE_WriteNum("m_nHitbox", hitbox);
+            TE_WriteNum("m_nIndex", index);
+        }
+        case PaintSurface_NonSolidStaticProp:
+        {
+            float start[3];
+            for (int i = 0; i < 3; i++)
+            {
+                start[i] = pos[i] - dir[i] * 8.0;
+            }
+
+            TE_Start("Entity Decal");
+            TE_WriteVector("m_vecOrigin", pos);
+            TE_WriteVector("m_vecStart", start);
+            TE_WriteNum("m_nEntity", 0);
+            TE_WriteNum("m_nHitbox", hitbox);
+            TE_WriteNum("m_nIndex", index);
+        }
+        default:
+        {
+            TE_SetupWorldDecal(pos, index);
+        }
+    }
 }
 
-// Checks whether pos lies on a static prop with short traces through pos along the axes.
-// On a hit, dir is the projection direction (into the surface, along its normal).
-stock bool GetStaticPropSurfaceDir(const float pos[3], float dir[3])
+// Finds the surface pos lies on with short traces through pos along the axes. dir = projection
+// direction (into the surface, along its normal); entity / hitbox are set for PaintSurface_Entity.
+stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity, int &hitbox)
 {
     float axes[6][3] = { {0.0, 0.0, -1.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0} };
     float start[3], end[3], hit[3];
+    bool  onWorld = false;
 
     for (int a = 0; a < sizeof(axes); a++)
     {
-        for (int i = 0; i < 3; i++)
-        {
-            start[i] = pos[i] - axes[a][i] * 2.0;
-            end[i] = pos[i] + axes[a][i] * 2.0;
-        }
-
+        AxisRay(pos, axes[a], start, end);
         TR_TraceRayFilter(start, end, MASK_SHOT, RayType_EndPoint, TraceEntityFilterPlayer);
 
-        if (!TR_DidHit() || TR_StartSolid() || TR_GetEntityIndex() != 0 || TR_GetHitBoxIndex() <= 0)
+        if (!TR_DidHit() || TR_StartSolid())
         {
             continue;
         }
 
         TR_GetEndPosition(hit);
-        if (GetVectorDistance(hit, pos) > 0.5)
+
+        float dist = GetVectorDistance(hit, pos);
+        if (dist > 0.5)
         {
             continue;
         }
 
-        TR_GetPlaneNormal(null, dir);
-        NegateVector(dir);
+        int ent = TR_GetEntityIndex();
+
+        if (ent == 0 && TR_GetHitBoxIndex() == 0 && dist <= 0.05)
+        {
+            onWorld = true;    // exactly on a world brush; keep looking for a prop or entity touching it
+            continue;
+        }
+
+        if (ent == 0 && TR_GetHitBoxIndex() > 0)
+        {
+            TR_GetPlaneNormal(null, dir);
+            NegateVector(dir);
+            return PaintSurface_StaticProp;
+        }
+
+        if (ent > MaxClients && IsPaintableEntity(ent))
+        {
+            entity = ent;
+            hitbox = TR_GetHitBoxIndex();
+            TR_GetPlaneNormal(null, dir);
+            NegateVector(dir);
+            return PaintSurface_Entity;
+        }
+    }
+
+    if (onWorld)
+    {
+        return PaintSurface_World;
+    }
+
+    // non-solid entities are not hit by MASK_SHOT traces: clip the same rays against them directly
+    if (gCV_PaintNonSolid.BoolValue)
+    {
+        float mins[3], maxs[3];
+        for (int i = 0; i < 3; i++)
+        {
+            mins[i] = pos[i] - 2.0;
+            maxs[i] = pos[i] + 2.0;
+        }
+
+        ArrayList list = new ArrayList();
+        TR_EnumerateEntitiesBox(mins, maxs, PARTITION_NON_STATIC_EDICTS, EnumerateNonSolid, list);
+
+        for (int e = 0; e < list.Length; e++)
+        {
+            int ent = list.Get(e);
+
+            for (int a = 0; a < sizeof(axes); a++)
+            {
+                AxisRay(pos, axes[a], start, end);
+                TR_ClipRayToEntity(start, end, MASK_ALL, RayType_EndPoint, ent);
+
+                if (!TR_DidHit() || TR_StartSolid())
+                {
+                    continue;
+                }
+
+                TR_GetEndPosition(hit);
+                if (GetVectorDistance(hit, pos) > 0.5)
+                {
+                    continue;
+                }
+
+                entity = ent;
+                hitbox = TR_GetHitBoxIndex();
+                TR_GetPlaneNormal(null, dir);
+                NegateVector(dir);
+                delete list;
+                return PaintSurface_Entity;
+            }
+        }
+
+        delete list;
+
+        if (FindNonSolidStaticSurface(pos, dir, hitbox))
+        {
+            return PaintSurface_NonSolidStaticProp;
+        }
+    }
+
+    return PaintSurface_World;
+}
+
+stock void AxisRay(const float pos[3], const float axis[3], float start[3], float end[3])
+{
+    for (int i = 0; i < 3; i++)
+    {
+        start[i] = pos[i] - axis[i] * 2.0;
+        end[i]   = pos[i] + axis[i] * 2.0;
+    }
+}
+
+// Networked, visible, not a trigger.
+stock bool IsPaintableEntity(int entity)
+{
+    if (!IsValidEdict(entity) || !HasEntProp(entity, Prop_Send, "m_fEffects"))
+    {
+        return false;
+    }
+
+    if (GetEntProp(entity, Prop_Send, "m_fEffects") & PAINT_EF_NODRAW)
+    {
+        return false;
+    }
+
+    if (HasEntProp(entity, Prop_Send, "m_usSolidFlags") && (GetEntProp(entity, Prop_Send, "m_usSolidFlags") & PAINT_FSOLID_TRIGGER))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+stock bool IsNonSolidEntity(int entity)
+{
+    if (!HasEntProp(entity, Prop_Send, "m_nSolidType"))
+    {
+        return false;
+    }
+
+    return GetEntProp(entity, Prop_Send, "m_nSolidType") == PAINT_SOLID_NONE ||
+           (GetEntProp(entity, Prop_Send, "m_usSolidFlags") & PAINT_FSOLID_NOT_SOLID) != 0;
+}
+
+public bool EnumerateNonSolid(int entity, ArrayList list)
+{
+    if (entity > MaxClients && IsNonSolidEntity(entity) && IsPaintableEntity(entity))
+    {
+        list.Push(entity);
+    }
+
+    return true;
+}
+
+// TraceEye that also stops at non-solid entities in front of the hit (they are not hit by MASK_SHOT).
+stock bool TracePaint(int client, float pos[3])
+{
+    if (!TraceEye(client, pos))
+    {
+        return false;
+    }
+
+    if (!gCV_PaintNonSolid.BoolValue)
+    {
         return true;
     }
 
-    return false;
+    float eye[3];
+    GetClientEyePosition(client, eye);
+
+    ArrayList list = new ArrayList();
+    TR_EnumerateEntities(eye, pos, PARTITION_NON_STATIC_EDICTS, RayType_EndPoint, EnumerateNonSolid, list);
+
+    float best = GetVectorDistance(eye, pos), hit[3];
+
+    for (int e = 0; e < list.Length; e++)
+    {
+        TR_ClipRayToEntity(eye, pos, MASK_ALL, RayType_EndPoint, list.Get(e));
+
+        if (!TR_DidHit() || TR_StartSolid())
+        {
+            continue;
+        }
+
+        TR_GetEndPosition(hit);
+        float dist = GetVectorDistance(eye, hit);
+
+        if (dist < best)
+        {
+            best   = dist;
+            pos[0] = hit[0];
+            pos[1] = hit[1];
+            pos[2] = hit[2];
+        }
+    }
+
+    delete list;
+
+    float angles[3], fwd[3];
+    GetClientEyeAngles(client, angles);
+    GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
+    TraceNonSolidStaticProps(eye, fwd, best, pos);
+    TraceVisualWorld(eye, fwd, GetVectorDistance(eye, pos) - 0.5, pos);    // world surfaces without collision
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Non-solid static props
+//
+// A static prop without collision is not in the spatial partition, so no trace finds it. The plugin
+// therefore keeps its own copy: the static prop lump of the BSP (index, origin, angles, model, solid)
+// and the visual triangles of the models used by non-solid props (.mdl / .vvd / .vtx, LOD 0, body 0).
+// The eye ray and stored paint positions are tested against those triangles.
+// ---------------------------------------------------------------------------------------------------
+
+stock bool ReadFloat3(File file, float vec[3])
+{
+    int raw;
+    for (int i = 0; i < 3; i++)
+    {
+        if (!file.ReadInt32(raw))
+        {
+            return false;
+        }
+
+        vec[i] = view_as<float>(raw);
+    }
+
+    return true;
+}
+
+void LoadNonSolidStaticProps()
+{
+    if (g_hNSModelTris != null)
+    {
+        for (int i = 0; i < g_hNSModelTris.Length; i++)
+        {
+            ArrayList tris = g_hNSModelTris.Get(i);
+            delete tris;
+        }
+    }
+
+    delete g_hNSModelTris;
+    delete g_hNSModelBounds;
+    g_hNSModelTris   = new ArrayList();
+    g_hNSModelBounds = new ArrayList(6);
+    gI_NSPropCount   = 0;
+    gI_NSTriCount    = 0;
+
+    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
+    GetCurrentMap(sMap, sizeof(sMap));
+    FormatEx(sPath, sizeof(sPath), "maps/%s.bsp", sMap);
+
+    File bsp = OpenFile(sPath, "rb", true);
+    if (bsp == null)
+    {
+        return;
+    }
+
+    // game lump (35) -> 'sprp'
+    int ident, lumpOfs, lumpLen, count;
+    bsp.ReadInt32(ident);
+    bsp.Seek(8 + 16 * 35, SEEK_SET);
+    bsp.ReadInt32(lumpOfs);
+    bsp.ReadInt32(lumpLen);
+
+    if (ident != 0x50534256 || lumpLen < 4)
+    {
+        delete bsp;
+        return;
+    }
+
+    bsp.Seek(lumpOfs, SEEK_SET);
+    bsp.ReadInt32(count);
+
+    int sprpOfs = 0, sprpLen = 0;
+    for (int i = 0; i < count; i++)
+    {
+        int id, flags, version, ofs, len;
+        bsp.ReadInt32(id);
+        bsp.ReadUint16(flags);
+        bsp.ReadUint16(version);
+        bsp.ReadInt32(ofs);
+        bsp.ReadInt32(len);
+
+        if (id == 0x73707270 && !(flags & 1))    // compressed game lumps are not supported
+        {
+            sprpOfs = ofs;
+            sprpLen = len;
+        }
+    }
+
+    if (sprpLen < 12)
+    {
+        delete bsp;
+        return;
+    }
+
+    bsp.Seek(sprpOfs, SEEK_SET);
+
+    int dictCount;
+    bsp.ReadInt32(dictCount);
+    int dictOfs = sprpOfs + 4;
+    bsp.Seek(dictOfs + 128 * dictCount, SEEK_SET);
+
+    int leafCount, propCount;
+    bsp.ReadInt32(leafCount);
+    bsp.Seek(dictOfs + 128 * dictCount + 4 + 2 * leafCount, SEEK_SET);
+    bsp.ReadInt32(propCount);
+
+    int propOfs = dictOfs + 128 * dictCount + 4 + 2 * leafCount + 4;
+    if (propCount <= 0 || dictCount <= 0)
+    {
+        delete bsp;
+        return;
+    }
+
+    // the prop struct grew over the lump versions; the fields used here keep their offsets
+    int propSize = (sprpOfs + sprpLen - propOfs) / propCount;
+    if (propSize < 32)
+    {
+        delete bsp;
+        return;
+    }
+
+    ArrayList dictModel = new ArrayList();    // dict entry -> model index, -1 not loaded yet, -2 unusable
+    for (int i = 0; i < dictCount; i++)
+    {
+        dictModel.Push(-1);
+    }
+
+    for (int i = 0; i < propCount && gI_NSPropCount < NS_MAX_PROPS; i++)
+    {
+        float origin[3], angles[3];
+        int   propType, solid;
+
+        bsp.Seek(propOfs + propSize * i, SEEK_SET);
+        ReadFloat3(bsp, origin);
+        ReadFloat3(bsp, angles);
+        bsp.ReadUint16(propType);
+        bsp.Seek(propOfs + propSize * i + 30, SEEK_SET);
+        bsp.ReadUint8(solid);
+
+        if (solid != PAINT_SOLID_NONE || propType < 0 || propType >= dictCount)
+        {
+            continue;
+        }
+
+        int model = dictModel.Get(propType);
+        if (model == -1)
+        {
+            char sModel[PLATFORM_MAX_PATH];
+            bsp.Seek(dictOfs + 128 * propType, SEEK_SET);
+            bsp.ReadString(sModel, sizeof(sModel), 128);
+
+            float     bounds[6];
+            ArrayList tris = LoadModelTriangles(sModel, bounds);
+
+            if (tris != null && gI_NSTriCount + tris.Length > NS_MAX_TOTAL_TRIS)
+            {
+                delete tris;
+            }
+
+            if (tris == null)
+            {
+                model = -2;
+            }
+            else
+            {
+                gI_NSTriCount += tris.Length;
+                model          = g_hNSModelTris.Push(tris);
+                g_hNSModelBounds.PushArray(bounds);
+            }
+
+            dictModel.Set(propType, model);
+        }
+
+        if (model < 0)
+        {
+            continue;
+        }
+
+        int   n = gI_NSPropCount++;
+        float fwd[3], right[3], up[3], bounds[6];
+        GetAngleVectors(angles, fwd, right, up);
+        g_hNSModelBounds.GetArray(model, bounds);
+
+        gI_NSPropIndex[n] = i;
+        gI_NSPropModel[n] = model;
+
+        float center[3], size[3];
+        for (int a = 0; a < 3; a++)
+        {
+            gF_NSPropOrigin[n][a]   = origin[a];
+            gF_NSPropAxes[n][a]     = fwd[a];
+            gF_NSPropAxes[n][3 + a] = -right[a];
+            gF_NSPropAxes[n][6 + a] = up[a];
+            center[a]               = (bounds[a] + bounds[3 + a]) * 0.5;
+            size[a]                 = bounds[3 + a] - bounds[a];
+        }
+
+        NSLocalToWorld(n, center, gF_NSPropCenter[n], true);
+        gF_NSPropRadius[n] = GetVectorLength(size) * 0.5 + 1.0;
+    }
+
+    delete dictModel;
+    delete bsp;
+}
+
+// Visual triangles of a model (body 0, LOD 0) in model space. bounds = hull mins, maxs.
+ArrayList LoadModelTriangles(const char[] sModel, float bounds[6])
+{
+    char sBase[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
+    strcopy(sBase, sizeof(sBase), sModel);
+
+    int len = strlen(sBase);
+    if (len < 5 || !StrEqual(sBase[len - 4], ".mdl", false))
+    {
+        return null;
+    }
+
+    sBase[len - 4] = '\0';
+
+    // --- .mdl: hull and, per mesh, the index of its first vertex in the .vvd
+    File mdl = OpenFile(sModel, "rb", true);
+    if (mdl == null)
+    {
+        return null;
+    }
+
+    int id, version, numBodyParts, bodyPartIndex;
+    mdl.ReadInt32(id);
+    mdl.ReadInt32(version);
+
+    if (id != 0x54534449 || version < 44 || version > 48)
+    {
+        delete mdl;
+        return null;
+    }
+
+    float mins[3], maxs[3];
+    mdl.Seek(104, SEEK_SET);
+    ReadFloat3(mdl, mins);
+    ReadFloat3(mdl, maxs);
+
+    for (int a = 0; a < 3; a++)
+    {
+        bounds[a]     = mins[a];
+        bounds[3 + a] = maxs[a];
+    }
+
+    mdl.Seek(232, SEEK_SET);
+    mdl.ReadInt32(numBodyParts);
+    mdl.ReadInt32(bodyPartIndex);
+
+    ArrayList meshBase = new ArrayList();
+
+    for (int b = 0; b < numBodyParts; b++)
+    {
+        int bodyPart = bodyPartIndex + 16 * b;
+        int numModels, base, modelIndex;
+
+        mdl.Seek(bodyPart + 4, SEEK_SET);
+        mdl.ReadInt32(numModels);
+        mdl.ReadInt32(base);
+        mdl.ReadInt32(modelIndex);
+
+        if (numModels < 1)
+        {
+            continue;
+        }
+
+        int model = bodyPart + modelIndex;
+        int numMeshes, meshIndex, numVertices, vertexIndex;
+
+        mdl.Seek(model + 72, SEEK_SET);
+        mdl.ReadInt32(numMeshes);
+        mdl.ReadInt32(meshIndex);
+        mdl.ReadInt32(numVertices);
+        mdl.ReadInt32(vertexIndex);
+
+        for (int m = 0; m < numMeshes; m++)
+        {
+            int vertexOffset;
+            mdl.Seek(model + meshIndex + 116 * m + 12, SEEK_SET);
+            mdl.ReadInt32(vertexOffset);
+            meshBase.Push(vertexIndex / 48 + vertexOffset);
+        }
+    }
+
+    delete mdl;
+
+    // --- .vvd: positions + normals of LOD 0
+    FormatEx(sPath, sizeof(sPath), "%s.vvd", sBase);
+    File vvd = OpenFile(sPath, "rb", true);
+    if (vvd == null)
+    {
+        delete meshBase;
+        return null;
+    }
+
+    int numVerts, numFixups, fixupStart, vertexStart;
+    vvd.ReadInt32(id);
+    vvd.Seek(16, SEEK_SET);
+    vvd.ReadInt32(numVerts);
+    vvd.Seek(48, SEEK_SET);
+    vvd.ReadInt32(numFixups);
+    vvd.ReadInt32(fixupStart);
+    vvd.ReadInt32(vertexStart);
+
+    if (id != 0x56534449 || numVerts <= 0 || numVerts > 65536)
+    {
+        delete vvd;
+        delete meshBase;
+        return null;
+    }
+
+    ArrayList verts = new ArrayList(6);
+    int       raw[12];
+    float     vert[6];
+
+    if (numFixups == 0)
+    {
+        vvd.Seek(vertexStart, SEEK_SET);
+
+        for (int i = 0; i < numVerts; i++)
+        {
+            vvd.Read(raw, 12, 4);
+
+            for (int a = 0; a < 6; a++)
+            {
+                vert[a] = view_as<float>(raw[4 + a]);
+            }
+
+            verts.PushArray(vert);
+        }
+    }
+    else
+    {
+        for (int f = 0; f < numFixups; f++)
+        {
+            int lod, source, num;
+            vvd.Seek(fixupStart + 12 * f, SEEK_SET);
+            vvd.ReadInt32(lod);
+            vvd.ReadInt32(source);
+            vvd.ReadInt32(num);
+            vvd.Seek(vertexStart + 48 * source, SEEK_SET);
+
+            for (int i = 0; i < num && verts.Length < numVerts; i++)
+            {
+                vvd.Read(raw, 12, 4);
+
+                for (int a = 0; a < 6; a++)
+                {
+                    vert[a] = view_as<float>(raw[4 + a]);
+                }
+
+                verts.PushArray(vert);
+            }
+        }
+    }
+
+    delete vvd;
+
+    // --- .vtx: triangle indices
+    static char sExt[][] = { ".dx90.vtx", ".dx80.vtx", ".sw.vtx", ".vtx" };
+    File        vtx      = null;
+
+    for (int i = 0; i < sizeof(sExt) && vtx == null; i++)
+    {
+        FormatEx(sPath, sizeof(sPath), "%s%s", sBase, sExt[i]);
+        if (FileExists(sPath, true))
+        {
+            vtx = OpenFile(sPath, "rb", true);
+        }
+    }
+
+    if (vtx == null)
+    {
+        delete verts;
+        delete meshBase;
+        return null;
+    }
+
+    ArrayList tris    = new ArrayList(NS_TRI_BLOCK);
+    ArrayList sgVerts = new ArrayList();
+    ArrayList sgIndex = new ArrayList();
+    bool      ok      = true;
+    int       mesh    = 0;
+    int       vtxBodyParts, vtxBodyPartOfs;
+
+    vtx.Seek(28, SEEK_SET);
+    vtx.ReadInt32(vtxBodyParts);
+    vtx.ReadInt32(vtxBodyPartOfs);
+
+    for (int b = 0; b < vtxBodyParts && ok; b++)
+    {
+        int bodyPart = vtxBodyPartOfs + 8 * b;
+        int numModels, modelOfs, numLods, lodOfs, numMeshes, meshOfs;
+
+        vtx.Seek(bodyPart, SEEK_SET);
+        vtx.ReadInt32(numModels);
+        vtx.ReadInt32(modelOfs);
+
+        if (numModels < 1)
+        {
+            continue;
+        }
+
+        int model = bodyPart + modelOfs;
+        vtx.Seek(model, SEEK_SET);
+        vtx.ReadInt32(numLods);
+        vtx.ReadInt32(lodOfs);
+
+        int lod = model + lodOfs;
+        vtx.Seek(lod, SEEK_SET);
+        vtx.ReadInt32(numMeshes);
+        vtx.ReadInt32(meshOfs);
+
+        for (int m = 0; m < numMeshes && ok; m++, mesh++)
+        {
+            if (mesh >= meshBase.Length)
+            {
+                ok = false;
+                break;
+            }
+
+            int base    = meshBase.Get(mesh);
+            int meshPos = lod + meshOfs + 9 * m;
+            int numGroups, groupOfs;
+
+            vtx.Seek(meshPos, SEEK_SET);
+            vtx.ReadInt32(numGroups);
+            vtx.ReadInt32(groupOfs);
+
+            for (int g = 0; g < numGroups && ok; g++)
+            {
+                int group = meshPos + groupOfs + 25 * g;
+                int numGroupVerts, vertOfs, numIndices, indexOfs, numStrips, stripOfs;
+
+                vtx.Seek(group, SEEK_SET);
+                vtx.ReadInt32(numGroupVerts);
+                vtx.ReadInt32(vertOfs);
+                vtx.ReadInt32(numIndices);
+                vtx.ReadInt32(indexOfs);
+                vtx.ReadInt32(numStrips);
+                vtx.ReadInt32(stripOfs);
+
+                sgVerts.Clear();
+                sgIndex.Clear();
+
+                for (int i = 0; i < numGroupVerts; i++)
+                {
+                    int orig;
+                    vtx.Seek(group + vertOfs + 9 * i + 4, SEEK_SET);
+                    vtx.ReadUint16(orig);
+                    sgVerts.Push(base + orig);
+                }
+
+                vtx.Seek(group + indexOfs, SEEK_SET);
+                for (int i = 0; i < numIndices; i++)
+                {
+                    int index;
+                    vtx.ReadUint16(index);
+                    sgIndex.Push(index);
+                }
+
+                for (int s = 0; s < numStrips && ok; s++)
+                {
+                    int strip = group + stripOfs + 27 * s;
+                    int stripIndices, stripIndexOfs, stripFlags;
+
+                    vtx.Seek(strip, SEEK_SET);
+                    vtx.ReadInt32(stripIndices);
+                    vtx.ReadInt32(stripIndexOfs);
+                    vtx.Seek(strip + 18, SEEK_SET);
+                    vtx.ReadUint8(stripFlags);
+
+                    bool list = (stripFlags & 1) != 0;
+                    int  step = list ? 3 : 1;
+
+                    for (int i = 0; i + 2 < stripIndices && ok; i += step)
+                    {
+                        int k0 = stripIndexOfs + i, k1 = k0 + 1, k2 = k0 + 2;
+
+                        if (!list && (i & 1))
+                        {
+                            k0 = k1;
+                            k1 = stripIndexOfs + i;
+                        }
+
+                        if (k2 >= sgIndex.Length || k0 >= sgIndex.Length || k1 >= sgIndex.Length)
+                        {
+                            ok = false;
+                            break;
+                        }
+
+                        ok = AddModelTriangle(tris, verts, sgVerts, sgIndex.Get(k0), sgIndex.Get(k1), sgIndex.Get(k2));
+                    }
+                }
+            }
+        }
+    }
+
+    delete vtx;
+    delete verts;
+    delete meshBase;
+    delete sgVerts;
+    delete sgIndex;
+
+    if (!ok || tris.Length == 0)
+    {
+        delete tris;
+        return null;
+    }
+
+    return tris;
+}
+
+bool AddModelTriangle(ArrayList tris, ArrayList verts, ArrayList groupVerts, int i0, int i1, int i2)
+{
+    if (tris.Length >= NS_MAX_MODEL_TRIS)
+    {
+        return false;
+    }
+
+    int idx[3];
+    idx[0] = i0;
+    idx[1] = i1;
+    idx[2] = i2;
+
+    float tri[NS_TRI_BLOCK], vert[6], normalSum[3];
+
+    for (int k = 0; k < 3; k++)
+    {
+        if (idx[k] < 0 || idx[k] >= groupVerts.Length)
+        {
+            return false;
+        }
+
+        int v = groupVerts.Get(idx[k]);
+        if (v < 0 || v >= verts.Length)
+        {
+            return false;
+        }
+
+        verts.GetArray(v, vert);
+
+        for (int a = 0; a < 3; a++)
+        {
+            tri[3 * k + a] = vert[a];
+            normalSum[a]  += vert[3 + a];
+        }
+    }
+
+    // geometric normal, on the side of the vertex normals
+    float e1[3], e2[3], normal[3];
+    for (int a = 0; a < 3; a++)
+    {
+        e1[a] = tri[3 + a] - tri[a];
+        e2[a] = tri[6 + a] - tri[a];
+    }
+
+    GetVectorCrossProduct(e1, e2, normal);
+    if (NormalizeVector(normal, normal) < 0.000001)
+    {
+        return true;    // degenerate triangle
+    }
+
+    if (GetVectorDotProduct(normal, normalSum) < 0.0)
+    {
+        NegateVector(normal);
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        tri[9 + a] = normal[a];
+    }
+
+    tris.PushArray(tri);
+    return true;
+}
+
+stock void NSWorldToLocal(int prop, const float world[3], float local[3], bool point)
+{
+    float d[3];
+    for (int a = 0; a < 3; a++)
+    {
+        d[a] = point ? world[a] - gF_NSPropOrigin[prop][a] : world[a];
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        local[a] = d[0] * gF_NSPropAxes[prop][3 * a] + d[1] * gF_NSPropAxes[prop][3 * a + 1] + d[2] * gF_NSPropAxes[prop][3 * a + 2];
+    }
+}
+
+stock void NSLocalToWorld(int prop, const float local[3], float world[3], bool point)
+{
+    for (int a = 0; a < 3; a++)
+    {
+        world[a] = local[0] * gF_NSPropAxes[prop][a] + local[1] * gF_NSPropAxes[prop][3 + a] + local[2] * gF_NSPropAxes[prop][6 + a];
+
+        if (point)
+        {
+            world[a] += gF_NSPropOrigin[prop][a];
+        }
+    }
+}
+
+// Eye ray against the visual triangles of the non-solid static props. Only triangles facing the ray
+// count (decals are projected onto those). pos is replaced when something is hit closer than maxDist.
+stock bool TraceNonSolidStaticProps(const float start[3], const float dir[3], float maxDist, float pos[3])
+{
+    float best  = maxDist;
+    bool  found = false;
+    float o[3], d[3], tri[NS_TRI_BLOCK], bounds[6];
+
+    for (int p = 0; p < gI_NSPropCount; p++)
+    {
+        // bounding sphere
+        float radius = gF_NSPropRadius[p];
+        float cx    = gF_NSPropCenter[p][0] - start[0];
+        float cy    = gF_NSPropCenter[p][1] - start[1];
+        float cz    = gF_NSPropCenter[p][2] - start[2];
+        float along = cx * dir[0] + cy * dir[1] + cz * dir[2];
+        if (along < -radius || along > best + radius)
+        {
+            continue;
+        }
+
+        if (cx * cx + cy * cy + cz * cz - along * along > radius * radius)
+        {
+            continue;
+        }
+
+        NSWorldToLocal(p, start, o, true);
+        NSWorldToLocal(p, dir, d, false);
+
+        // hull box
+        g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
+
+        float tNear = 0.0, tFar = best;
+        bool  miss  = false;
+
+        for (int a = 0; a < 3 && !miss; a++)
+        {
+            if (FloatAbs(d[a]) < 0.000001)
+            {
+                miss = (o[a] < bounds[a] - 1.0 || o[a] > bounds[3 + a] + 1.0);
+                continue;
+            }
+
+            float t1 = (bounds[a] - 1.0 - o[a]) / d[a];
+            float t2 = (bounds[3 + a] + 1.0 - o[a]) / d[a];
+
+            if (t1 > t2)
+            {
+                float tmp = t1;
+                t1        = t2;
+                t2        = tmp;
+            }
+
+            if (t1 > tNear) tNear = t1;
+            if (t2 < tFar) tFar = t2;
+
+            miss = (tNear > tFar);
+        }
+
+        if (miss)
+        {
+            continue;
+        }
+
+        ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
+        int       n    = tris.Length;
+
+        for (int i = 0; i < n; i++)
+        {
+            tris.GetArray(i, tri);
+
+            // facing the ray?
+            if (tri[9] * d[0] + tri[10] * d[1] + tri[11] * d[2] >= 0.0)
+            {
+                continue;
+            }
+
+            // Moeller-Trumbore
+            float e1x = tri[3] - tri[0], e1y = tri[4] - tri[1], e1z = tri[5] - tri[2];
+            float e2x = tri[6] - tri[0], e2y = tri[7] - tri[1], e2z = tri[8] - tri[2];
+            float px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+            float det = e1x * px + e1y * py + e1z * pz;
+
+            if (FloatAbs(det) < 0.0000001)
+            {
+                continue;
+            }
+
+            float inv = 1.0 / det;
+            float tx = o[0] - tri[0], ty = o[1] - tri[1], tz = o[2] - tri[2];
+            float u = (tx * px + ty * py + tz * pz) * inv;
+
+            if (u < 0.0 || u > 1.0)
+            {
+                continue;
+            }
+
+            float qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+            float v = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
+
+            if (v < 0.0 || u + v > 1.0)
+            {
+                continue;
+            }
+
+            float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+
+            if (t > 0.0 && t < best)
+            {
+                best  = t;
+                found = true;
+            }
+        }
+    }
+
+    if (found)
+    {
+        for (int a = 0; a < 3; a++)
+        {
+            pos[a] = start[a] + dir[a] * best;
+        }
+    }
+
+    return found;
+}
+
+// Is pos on a triangle of a non-solid static prop? dir = projection direction (into the surface),
+// hitbox = static prop index + 1 (what "Entity Decal" expects for static props).
+stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitbox)
+{
+    float best  = 0.5;
+    bool  found = false;
+    float local[3], tri[NS_TRI_BLOCK], bounds[6], normal[3];
+
+    for (int p = 0; p < gI_NSPropCount; p++)
+    {
+        float radius = gF_NSPropRadius[p] + 1.0;
+        float cx = pos[0] - gF_NSPropCenter[p][0];
+        float cy = pos[1] - gF_NSPropCenter[p][1];
+        float cz = pos[2] - gF_NSPropCenter[p][2];
+
+        if (cx * cx + cy * cy + cz * cz > radius * radius)
+        {
+            continue;
+        }
+
+        NSWorldToLocal(p, pos, local, true);
+        g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
+
+        if (local[0] < bounds[0] - 1.0 || local[0] > bounds[3] + 1.0 ||
+            local[1] < bounds[1] - 1.0 || local[1] > bounds[4] + 1.0 ||
+            local[2] < bounds[2] - 1.0 || local[2] > bounds[5] + 1.0)
+        {
+            continue;
+        }
+
+        ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
+        int       n    = tris.Length;
+
+        for (int i = 0; i < n; i++)
+        {
+            tris.GetArray(i, tri);
+
+            float dist = (local[0] - tri[0]) * tri[9] + (local[1] - tri[1]) * tri[10] + (local[2] - tri[2]) * tri[11];
+            if (FloatAbs(dist) >= best)
+            {
+                continue;
+            }
+
+            // point projected onto the plane inside the triangle (0.25 units of slack at the edges)?
+            float q[3], g[3], e1[3], e2[3];
+            for (int a = 0; a < 3; a++)
+            {
+                q[a]  = local[a] - tri[9 + a] * dist;
+                e1[a] = tri[3 + a] - tri[a];
+                e2[a] = tri[6 + a] - tri[a];
+            }
+
+            GetVectorCrossProduct(e1, e2, g);
+            NormalizeVector(g, g);
+
+            bool inside = true;
+            for (int k = 0; k < 3 && inside; k++)
+            {
+                int   k1 = (k + 1) % 3;
+                float edge[3], rel[3], cross[3];
+
+                for (int a = 0; a < 3; a++)
+                {
+                    edge[a] = tri[3 * k1 + a] - tri[3 * k + a];
+                    rel[a]  = q[a] - tri[3 * k + a];
+                }
+
+                float edgeLen = GetVectorLength(edge);
+                GetVectorCrossProduct(edge, rel, cross);
+                inside = (edgeLen > 0.0 && GetVectorDotProduct(cross, g) / edgeLen >= -0.25);
+            }
+
+            if (!inside)
+            {
+                continue;
+            }
+
+            best   = FloatAbs(dist);
+            found  = true;
+            hitbox = gI_NSPropIndex[p] + 1;
+
+            for (int a = 0; a < 3; a++)
+            {
+                normal[a] = tri[9 + a];
+            }
+
+            NSLocalToWorld(p, normal, dir, false);
+            NegateVector(dir);
+        }
+    }
+
+    return found;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Non-solid world surfaces
+//
+// World faces without collision (displacements with collision disabled, brushes made non-solid) are not
+// hit by traces. The plugin keeps the drawable world faces (world model, BSP tree) and the displacement
+// triangles and traces the eye ray against them visually. A hit closer than the normal trace is painted
+// with a "World Decal" like any world surface, so redrawn and loaded paints need nothing extra.
+// ---------------------------------------------------------------------------------------------------
+
+#define VW_SKIP_SURF_FLAGS  0x03CE   // sky2d, sky, warp, trigger, nodraw, hint, skip
+
+ArrayList g_hVWPlanes;       // nx, ny, nz, dist
+ArrayList g_hVWNodes;        // planenum, child 0, child 1
+ArrayList g_hVWLeafs;        // first leaf face, leaf face count
+ArrayList g_hVWLeafFaces;    // face index
+ArrayList g_hVWFaces;        // per face: nx, ny, nz, dist (facing out), first vertex, vertex count (0 = skip)
+ArrayList g_hVWFaceVerts;    // x, y, z
+ArrayList g_hVWDispBounds;   // mins, maxs, first triangle, triangle count
+ArrayList g_hVWDispTris;     // v0, v1, v2, normal
+
+float     gF_VWStart[3];
+float     gF_VWDir[3];
+float     gF_VWBest;
+
+void FreeVisualWorld()
+{
+    delete g_hVWPlanes;
+    delete g_hVWNodes;
+    delete g_hVWLeafs;
+    delete g_hVWLeafFaces;
+    delete g_hVWFaces;
+    delete g_hVWFaceVerts;
+    delete g_hVWDispBounds;
+    delete g_hVWDispTris;
+}
+
+stock bool VWLump(File bsp, int lump, int &ofs, int &len, int &version)
+{
+    bsp.Seek(8 + 16 * lump, SEEK_SET);
+    bsp.ReadInt32(ofs);
+    bsp.ReadInt32(len);
+    bsp.ReadInt32(version);
+    return len > 0;
+}
+
+void LoadVisualWorld()
+{
+    FreeVisualWorld();
+
+    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
+    GetCurrentMap(sMap, sizeof(sMap));
+    FormatEx(sPath, sizeof(sPath), "maps/%s.bsp", sMap);
+
+    File bsp = OpenFile(sPath, "rb", true);
+    if (bsp == null)
+    {
+        return;
+    }
+
+    int ident, ofs, len, ver;
+    bsp.ReadInt32(ident);
+
+    if (ident != 0x50534256)
+    {
+        delete bsp;
+        return;
+    }
+
+    // planes (1)
+    VWLump(bsp, 1, ofs, len, ver);
+    g_hVWPlanes = new ArrayList(4);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 20; i++)
+    {
+        float normal[3], plane[4];
+        int   raw, type;
+        ReadFloat3(bsp, normal);
+        bsp.ReadInt32(raw);
+        bsp.ReadInt32(type);
+        plane[0] = normal[0];
+        plane[1] = normal[1];
+        plane[2] = normal[2];
+        plane[3] = view_as<float>(raw);
+        g_hVWPlanes.PushArray(plane);
+    }
+
+    // vertices (3), edges (12), surfedges (13)
+    ArrayList verts = new ArrayList(3);
+    VWLump(bsp, 3, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 12; i++)
+    {
+        float v[3];
+        ReadFloat3(bsp, v);
+        verts.PushArray(v);
+    }
+
+    ArrayList edges = new ArrayList(2);
+    VWLump(bsp, 12, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 4; i++)
+    {
+        int e[2];
+        bsp.ReadUint16(e[0]);
+        bsp.ReadUint16(e[1]);
+        edges.PushArray(e);
+    }
+
+    ArrayList surfedges = new ArrayList();
+    VWLump(bsp, 13, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 4; i++)
+    {
+        int se;
+        bsp.ReadInt32(se);
+        surfedges.Push(se);
+    }
+
+    // texinfo flags (6)
+    ArrayList texflags = new ArrayList();
+    VWLump(bsp, 6, ofs, len, ver);
+
+    for (int i = 0; i < len / 72; i++)
+    {
+        int flags;
+        bsp.Seek(ofs + 72 * i + 64, SEEK_SET);
+        bsp.ReadInt32(flags);
+        texflags.Push(flags);
+    }
+
+    // world model faces (14)
+    int worldFirst = 0, worldCount = 0;
+    if (VWLump(bsp, 14, ofs, len, ver))
+    {
+        bsp.Seek(ofs + 40, SEEK_SET);
+        bsp.ReadInt32(worldFirst);
+        bsp.ReadInt32(worldCount);
+    }
+
+    // faces (7): drawable world faces as polygons, displacement base faces kept for the corners
+    VWLump(bsp, 7, ofs, len, ver);
+    int faceCount = len / 56;
+    int faceOfs   = ofs;
+
+    g_hVWFaces     = new ArrayList(6);
+    g_hVWFaceVerts = new ArrayList(3);
+
+    for (int i = 0; i < faceCount; i++)
+    {
+        int planenum, side, firstedge, numedges, texinfo, dispinfo;
+        bsp.Seek(faceOfs + 56 * i, SEEK_SET);
+        bsp.ReadUint16(planenum);
+        bsp.ReadUint8(side);
+        bsp.Seek(faceOfs + 56 * i + 4, SEEK_SET);
+        bsp.ReadInt32(firstedge);
+        bsp.ReadInt16(numedges);
+        bsp.ReadInt16(texinfo);
+        bsp.ReadInt16(dispinfo);
+
+        float face[6];
+        bool  draw = (i >= worldFirst && i < worldFirst + worldCount && dispinfo == -1 && texinfo >= 0 &&
+                      texinfo < texflags.Length && !(texflags.Get(texinfo) & VW_SKIP_SURF_FLAGS) &&
+                      planenum < g_hVWPlanes.Length && numedges >= 3);
+
+        if (draw)
+        {
+            float plane[4];
+            g_hVWPlanes.GetArray(planenum, plane);
+
+            float sign = side ? -1.0 : 1.0;
+            face[0]    = plane[0] * sign;
+            face[1]    = plane[1] * sign;
+            face[2]    = plane[2] * sign;
+            face[3]    = plane[3] * sign;
+            face[4]    = float(g_hVWFaceVerts.Length);
+            face[5]    = float(numedges);
+
+            for (int k = firstedge; k < firstedge + numedges; k++)
+            {
+                int se = surfedges.Get(k), e[2];
+                float v[3];
+                edges.GetArray(se >= 0 ? se : -se, e);
+                verts.GetArray(se >= 0 ? e[0] : e[1], v);
+                g_hVWFaceVerts.PushArray(v);
+            }
+        }
+
+        g_hVWFaces.PushArray(face);
+    }
+
+    // BSP tree: nodes (5), leafs (10), leaf faces (16)
+    g_hVWNodes = new ArrayList(3);
+    VWLump(bsp, 5, ofs, len, ver);
+
+    for (int i = 0; i < len / 32; i++)
+    {
+        int node[3];
+        bsp.Seek(ofs + 32 * i, SEEK_SET);
+        bsp.ReadInt32(node[0]);
+        bsp.ReadInt32(node[1]);
+        bsp.ReadInt32(node[2]);
+        g_hVWNodes.PushArray(node);
+    }
+
+    g_hVWLeafs = new ArrayList(2);
+    VWLump(bsp, 10, ofs, len, ver);
+    int leafSize = (ver == 0) ? 56 : 32;
+
+    for (int i = 0; i < len / leafSize; i++)
+    {
+        int leaf[2];
+        bsp.Seek(ofs + leafSize * i + 20, SEEK_SET);
+        bsp.ReadUint16(leaf[0]);
+        bsp.ReadUint16(leaf[1]);
+        g_hVWLeafs.PushArray(leaf);
+    }
+
+    g_hVWLeafFaces = new ArrayList();
+    VWLump(bsp, 16, ofs, len, ver);
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int i = 0; i < len / 2; i++)
+    {
+        int face;
+        bsp.ReadUint16(face);
+        g_hVWLeafFaces.Push(face);
+    }
+
+    // displacements: info (26), vertices (33)
+    g_hVWDispBounds = new ArrayList(8);
+    g_hVWDispTris   = new ArrayList(NS_TRI_BLOCK);
+
+    int dispOfs, dispLen, vertOfs, vertLen;
+    VWLump(bsp, 26, dispOfs, dispLen, ver);
+    VWLump(bsp, 33, vertOfs, vertLen, ver);
+
+    for (int i = 0; i < dispLen / 176; i++)
+    {
+        float start[3];
+        int   vertStart, power, mapFace;
+        bsp.Seek(dispOfs + 176 * i, SEEK_SET);
+        ReadFloat3(bsp, start);
+        bsp.ReadInt32(vertStart);
+        bsp.Seek(dispOfs + 176 * i + 20, SEEK_SET);
+        bsp.ReadInt32(power);
+        bsp.Seek(dispOfs + 176 * i + 36, SEEK_SET);
+        bsp.ReadUint16(mapFace);
+
+        if (power < 2 || power > 4 || mapFace >= faceCount)
+        {
+            continue;
+        }
+
+        // base face corners, rotated so that corner 0 is the start position
+        int planenum, side, firstedge, numedges, texinfo;
+        bsp.Seek(faceOfs + 56 * mapFace, SEEK_SET);
+        bsp.ReadUint16(planenum);
+        bsp.ReadUint8(side);
+        bsp.Seek(faceOfs + 56 * mapFace + 4, SEEK_SET);
+        bsp.ReadInt32(firstedge);
+        bsp.ReadInt16(numedges);
+        bsp.ReadInt16(texinfo);
+
+        if (numedges != 4 || (texinfo >= 0 && texinfo < texflags.Length && (texflags.Get(texinfo) & VW_SKIP_SURF_FLAGS)))
+        {
+            continue;
+        }
+
+        float corner[4][3];
+        int   first = 0;
+        float bestDist = -1.0;
+
+        for (int k = 0; k < 4; k++)
+        {
+            int se = surfedges.Get(firstedge + k), e[2];
+            edges.GetArray(se >= 0 ? se : -se, e);
+            verts.GetArray(se >= 0 ? e[0] : e[1], corner[k]);
+
+            float dist = GetVectorDistance(corner[k], start, true);
+            if (bestDist < 0.0 || dist < bestDist)
+            {
+                bestDist = dist;
+                first    = k;
+            }
+        }
+
+        float c[4][3];
+        for (int k = 0; k < 4; k++)
+        {
+            for (int a = 0; a < 3; a++)
+            {
+                c[k][a] = corner[(first + k) % 4][a];
+            }
+        }
+
+        float plane[4], faceNormal[3];
+        g_hVWPlanes.GetArray(planenum, plane);
+        for (int a = 0; a < 3; a++)
+        {
+            faceNormal[a] = side ? -plane[a] : plane[a];
+        }
+
+        // displaced grid: row i along corner 0 -> 3, column j along corner 0 -> 1
+        int n = (1 << power) + 1;
+        ArrayList grid = new ArrayList(3);
+        bsp.Seek(vertOfs + 20 * vertStart, SEEK_SET);
+
+        for (int row = 0; row < n; row++)
+        {
+            float e0[3], e1[3];
+            for (int a = 0; a < 3; a++)
+            {
+                e0[a] = c[0][a] + (c[3][a] - c[0][a]) * row / (n - 1);
+                e1[a] = c[1][a] + (c[2][a] - c[1][a]) * row / (n - 1);
+            }
+
+            for (int col = 0; col < n; col++)
+            {
+                float vec[3], p[3];
+                int   raw;
+                ReadFloat3(bsp, vec);
+                bsp.ReadInt32(raw);
+                float dist = view_as<float>(raw);
+                bsp.ReadInt32(raw);
+
+                for (int a = 0; a < 3; a++)
+                {
+                    p[a] = e0[a] + (e1[a] - e0[a]) * col / (n - 1) + vec[a] * dist;
+                }
+
+                grid.PushArray(p);
+            }
+        }
+
+        float bounds[8];
+        for (int a = 0; a < 3; a++)
+        {
+            bounds[a]     = 999999.0;
+            bounds[3 + a] = -999999.0;
+        }
+
+        bounds[6] = float(g_hVWDispTris.Length);
+
+        for (int row = 0; row < n - 1; row++)
+        {
+            for (int col = 0; col < n - 1; col++)
+            {
+                AddDispTriangle(grid, faceNormal, row * n + col, row * n + col + 1, (row + 1) * n + col + 1, bounds);
+                AddDispTriangle(grid, faceNormal, row * n + col, (row + 1) * n + col + 1, (row + 1) * n + col, bounds);
+            }
+        }
+
+        bounds[7] = float(g_hVWDispTris.Length) - bounds[6];
+
+        for (int a = 0; a < 3; a++)
+        {
+            bounds[a]     -= 1.0;
+            bounds[3 + a] += 1.0;
+        }
+
+        g_hVWDispBounds.PushArray(bounds);
+        delete grid;
+    }
+
+    delete verts;
+    delete edges;
+    delete surfedges;
+    delete texflags;
+    delete bsp;
+}
+
+void AddDispTriangle(ArrayList grid, const float faceNormal[3], int i0, int i1, int i2, float bounds[8])
+{
+    float tri[NS_TRI_BLOCK], p0[3], p1[3], p2[3];
+    grid.GetArray(i0, p0);
+    grid.GetArray(i1, p1);
+    grid.GetArray(i2, p2);
+
+    float e1[3], e2[3], normal[3];
+    SubtractVectors(p1, p0, e1);
+    SubtractVectors(p2, p0, e2);
+    GetVectorCrossProduct(e1, e2, normal);
+
+    if (NormalizeVector(normal, normal) < 0.000001)
+    {
+        return;
+    }
+
+    if (GetVectorDotProduct(normal, faceNormal) < 0.0)    // face the same way as the base face
+    {
+        NegateVector(normal);
+
+        for (int a = 0; a < 3; a++)
+        {
+            float tmp = p1[a];
+            p1[a]     = p2[a];
+            p2[a]     = tmp;
+        }
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        tri[a]     = p0[a];
+        tri[3 + a] = p1[a];
+        tri[6 + a] = p2[a];
+        tri[9 + a] = normal[a];
+
+        float lo = p0[a] < p1[a] ? p0[a] : p1[a];
+        lo       = lo < p2[a] ? lo : p2[a];
+        float hi = p0[a] > p1[a] ? p0[a] : p1[a];
+        hi       = hi > p2[a] ? hi : p2[a];
+
+        if (lo < bounds[a]) bounds[a] = lo;
+        if (hi > bounds[3 + a]) bounds[3 + a] = hi;
+    }
+
+    g_hVWDispTris.PushArray(tri);
+}
+
+// Visual trace against the world faces and displacements; pos is replaced when something is hit closer than
+// maxDist. Only surfaces facing the ray count.
+stock bool TraceVisualWorld(const float start[3], const float dir[3], float maxDist, float pos[3])
+{
+    if (g_hVWNodes == null || g_hVWNodes.Length == 0)
+    {
+        return false;
+    }
+
+    gF_VWBest = maxDist;
+    for (int a = 0; a < 3; a++)
+    {
+        gF_VWStart[a] = start[a];
+        gF_VWDir[a]   = dir[a];
+    }
+
+    TraceVWNode(0, 0.0, maxDist);
+    TraceVWDisps();
+
+    if (gF_VWBest >= maxDist)
+    {
+        return false;
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        pos[a] = start[a] + dir[a] * gF_VWBest;
+    }
+
+    return true;
+}
+
+void TraceVWNode(int node, float t0, float t1)
+{
+    if (t0 > gF_VWBest)
+    {
+        return;
+    }
+
+    if (node < 0)
+    {
+        TraceVWLeaf(-1 - node);
+        return;
+    }
+
+    int   data[3];
+    float plane[4];
+    g_hVWNodes.GetArray(node, data);
+    g_hVWPlanes.GetArray(data[0], plane);
+
+    float d0 = (gF_VWStart[0] + gF_VWDir[0] * t0) * plane[0] + (gF_VWStart[1] + gF_VWDir[1] * t0) * plane[1] + (gF_VWStart[2] + gF_VWDir[2] * t0) * plane[2] - plane[3];
+    float d1 = (gF_VWStart[0] + gF_VWDir[0] * t1) * plane[0] + (gF_VWStart[1] + gF_VWDir[1] * t1) * plane[1] + (gF_VWStart[2] + gF_VWDir[2] * t1) * plane[2] - plane[3];
+
+    if (d0 >= 0.0 && d1 >= 0.0)
+    {
+        TraceVWNode(data[1], t0, t1);
+    }
+    else if (d0 < 0.0 && d1 < 0.0)
+    {
+        TraceVWNode(data[2], t0, t1);
+    }
+    else
+    {
+        float tm   = t0 + (t1 - t0) * d0 / (d0 - d1);
+        int   near = d0 >= 0.0 ? data[1] : data[2];
+        int   far  = d0 >= 0.0 ? data[2] : data[1];
+
+        TraceVWNode(near, t0, tm);
+        TraceVWNode(far, tm, t1);
+    }
+}
+
+void TraceVWLeaf(int leaf)
+{
+    if (leaf < 0 || leaf >= g_hVWLeafs.Length)
+    {
+        return;
+    }
+
+    int data[2];
+    g_hVWLeafs.GetArray(leaf, data);
+
+    for (int k = data[0]; k < data[0] + data[1] && k < g_hVWLeafFaces.Length; k++)
+    {
+        int face = g_hVWLeafFaces.Get(k);
+        if (face >= g_hVWFaces.Length)
+        {
+            continue;
+        }
+
+        float info[6];
+        g_hVWFaces.GetArray(face, info);
+
+        int count = RoundToFloor(info[5]);
+        if (count < 3)
+        {
+            continue;
+        }
+
+        float den = info[0] * gF_VWDir[0] + info[1] * gF_VWDir[1] + info[2] * gF_VWDir[2];
+        if (den >= -0.000001)
+        {
+            continue;    // back-facing or parallel
+        }
+
+        float t = (info[3] - (info[0] * gF_VWStart[0] + info[1] * gF_VWStart[1] + info[2] * gF_VWStart[2])) / den;
+        if (t <= 0.0 || t >= gF_VWBest)
+        {
+            continue;
+        }
+
+        float p[3];
+        for (int a = 0; a < 3; a++)
+        {
+            p[a] = gF_VWStart[a] + gF_VWDir[a] * t;
+        }
+
+        int  first  = RoundToFloor(info[4]);
+        bool inside = true;
+
+        for (int i = 0; i < count && inside; i++)
+        {
+            float va[3], vb[3];
+            g_hVWFaceVerts.GetArray(first + i, va);
+            g_hVWFaceVerts.GetArray(first + (i + 1) % count, vb);
+
+            float ex = vb[0] - va[0], ey = vb[1] - va[1], ez = vb[2] - va[2];
+            float rx = p[0] - va[0], ry = p[1] - va[1], rz = p[2] - va[2];
+            float cx = ey * rz - ez * ry, cy = ez * rx - ex * rz, cz = ex * ry - ey * rx;
+
+            inside = (cx * info[0] + cy * info[1] + cz * info[2] >= -0.01);
+        }
+
+        if (inside)
+        {
+            gF_VWBest = t;
+        }
+    }
+}
+
+void TraceVWDisps()
+{
+    float bounds[8], tri[NS_TRI_BLOCK];
+
+    for (int i = 0; i < g_hVWDispBounds.Length; i++)
+    {
+        g_hVWDispBounds.GetArray(i, bounds);
+
+        float tNear = 0.0, tFar = gF_VWBest;
+        bool  miss  = false;
+
+        for (int a = 0; a < 3 && !miss; a++)
+        {
+            if (FloatAbs(gF_VWDir[a]) < 0.000001)
+            {
+                miss = (gF_VWStart[a] < bounds[a] || gF_VWStart[a] > bounds[3 + a]);
+                continue;
+            }
+
+            float t1 = (bounds[a] - gF_VWStart[a]) / gF_VWDir[a];
+            float t2 = (bounds[3 + a] - gF_VWStart[a]) / gF_VWDir[a];
+
+            if (t1 > t2)
+            {
+                float tmp = t1;
+                t1        = t2;
+                t2        = tmp;
+            }
+
+            if (t1 > tNear) tNear = t1;
+            if (t2 < tFar) tFar = t2;
+
+            miss = (tNear > tFar);
+        }
+
+        if (miss)
+        {
+            continue;
+        }
+
+        int first = RoundToFloor(bounds[6]), count = RoundToFloor(bounds[7]);
+
+        for (int k = first; k < first + count; k++)
+        {
+            g_hVWDispTris.GetArray(k, tri);
+
+            if (tri[9] * gF_VWDir[0] + tri[10] * gF_VWDir[1] + tri[11] * gF_VWDir[2] >= 0.0)
+            {
+                continue;
+            }
+
+            float e1x = tri[3] - tri[0], e1y = tri[4] - tri[1], e1z = tri[5] - tri[2];
+            float e2x = tri[6] - tri[0], e2y = tri[7] - tri[1], e2z = tri[8] - tri[2];
+            float px = gF_VWDir[1] * e2z - gF_VWDir[2] * e2y, py = gF_VWDir[2] * e2x - gF_VWDir[0] * e2z, pz = gF_VWDir[0] * e2y - gF_VWDir[1] * e2x;
+            float det = e1x * px + e1y * py + e1z * pz;
+
+            if (FloatAbs(det) < 0.0000001)
+            {
+                continue;
+            }
+
+            float inv = 1.0 / det;
+            float tx = gF_VWStart[0] - tri[0], ty = gF_VWStart[1] - tri[1], tz = gF_VWStart[2] - tri[2];
+            float u = (tx * px + ty * py + tz * pz) * inv;
+
+            if (u < 0.0 || u > 1.0)
+            {
+                continue;
+            }
+
+            float qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+            float v = (gF_VWDir[0] * qx + gF_VWDir[1] * qy + gF_VWDir[2] * qz) * inv;
+
+            if (v < 0.0 || u + v > 1.0)
+            {
+                continue;
+            }
+
+            float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+
+            if (t > 0.0 && t < gF_VWBest)
+            {
+                gF_VWBest = t;
+            }
+        }
+    }
 }
 
 stock void TE_SetupWorldDecal(const float vecOrigin[3], int index)
