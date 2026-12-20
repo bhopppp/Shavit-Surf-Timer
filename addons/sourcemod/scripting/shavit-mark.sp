@@ -1783,15 +1783,11 @@ stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity
     // non-solid entities are not hit by MASK_SHOT traces: clip the same rays against them directly
     if (gCV_PaintNonSolid.BoolValue)
     {
-        float mins[3], maxs[3];
-        for (int i = 0; i < 3; i++)
-        {
-            mins[i] = pos[i] - 2.0;
-            maxs[i] = pos[i] + 2.0;
-        }
+        // a zero-length hull ray = a box around pos (TR_EnumerateEntitiesBox needs SourceMod 1.11)
+        float mins[3] = { -2.0, -2.0, -2.0 }, maxs[3] = { 2.0, 2.0, 2.0 };
 
         ArrayList list = new ArrayList();
-        TR_EnumerateEntitiesBox(mins, maxs, PARTITION_NON_STATIC_EDICTS, EnumerateNonSolid, list);
+        TR_EnumerateEntitiesHull(pos, pos, mins, maxs, PARTITION_NON_STATIC_EDICTS, EnumerateNonSolid, list);
 
         for (int e = 0; e < list.Length; e++)
         {
@@ -1996,6 +1992,13 @@ stock bool TracePaint(int client, float pos[3])
 
 int gI_BspUsedLumps[] = { 1, 3, 5, 6, 7, 10, 12, 13, 14, 16, 26, 33 };
 
+// LZMA output buffer (the decoder is further below); declared here, before its first use
+char  gS_LzOut[LZMA_MAX_SIZE];
+int   gI_LzOutSize;
+
+// background loading of the solid static prop models (Frame_LoadSolidPropModels)
+int   gI_NSLoadCursor;
+
 // cache build job
 File  g_hBspJobIn;
 File  g_hBspJobOut;
@@ -2060,8 +2063,6 @@ void Frame_LoadVisualWorld(int serial)
 // The visual models of solid static props, loaded in the background with a small time budget per frame.
 // Paints use them where the collision model does not cover the visible surface (parts of a model left
 // without collision and covered by clip brushes instead, hulls that bridge curved surfaces).
-int gI_NSLoadCursor;
-
 void Frame_LoadSolidPropModels(int serial)
 {
     if (serial != gI_BspJobSerial)
@@ -2517,8 +2518,6 @@ void WriteLzmaOutput(File out)
 #define LZ_LITERAL      1847    // 0x300 << (lc + lp)
 #define LZ_MAX_LCLP     4
 
-char gS_LzOut[LZMA_MAX_SIZE];
-int  gI_LzOutSize;
 int  gI_LzProbs[LZ_LITERAL + (0x300 << LZ_MAX_LCLP)];
 File g_hLzIn;
 int  gI_LzInBuf[4096];
@@ -2758,7 +2757,12 @@ int LzmaRun(float until)
 
         if (LzBit(LZ_ISMATCH + (state << 4) + posState) == 0)
         {
-            int prev   = (pos > 0) ? (gS_LzOut[pos - 1] & 0xFF) : 0;
+            int prev   = 0;
+            if (pos > 0)
+            {
+                prev = gS_LzOut[pos - 1] & 0xFF;
+            }
+
             int probs  = LZ_LITERAL + 0x300 * (((pos & gI_LzLpMask) << lc) + (prev >> (8 - lc)));
             int symbol = 1;
 
