@@ -52,7 +52,7 @@
 // non-solid static props (see LoadNonSolidStaticProps)
 #define NS_MAX_PROPS             4096
 #define NS_MAX_MODEL_TRIS        20000   // models above this are skipped
-#define NS_MAX_TOTAL_TRIS        200000  // all models of a map together
+#define NS_MAX_TOTAL_TRIS        400000  // all models of a map together
 #define NS_TRI_BLOCK             12      // v0, v1, v2, normal (model space)
 
 /* Colour name, file name */
@@ -169,7 +169,8 @@ int           g_iConfirmAction[MAXPLAYERS + 1];
 
 int           gI_NSPropCount;
 int           gI_NSPropIndex[NS_MAX_PROPS];      // static prop index (decal hitbox = index + 1)
-int           gI_NSPropModel[NS_MAX_PROPS];      // index into g_hNSModelTris / g_hNSModelBounds
+int           gI_NSPropModel[NS_MAX_PROPS];      // index into g_hNSModelTris / g_hNSModelBounds, -1 not loaded yet, -2 unusable
+int           gI_NSPropDict[NS_MAX_PROPS];       // static prop dictionary entry
 float         gF_NSPropOrigin[NS_MAX_PROPS][3];
 float         gF_NSPropAxes[NS_MAX_PROPS][9];    // forward, left, up
 float         gF_NSPropCenter[NS_MAX_PROPS][3];  // bounding sphere
@@ -177,6 +178,8 @@ float         gF_NSPropRadius[NS_MAX_PROPS];
 ArrayList     g_hNSModelTris;                    // per model: ArrayList of triangles, or 0
 ArrayList     g_hNSModelBounds;                  // per model: mins[3], maxs[3]
 int           gI_NSTriCount;
+ArrayList     g_hNSDictModel;                    // per dictionary entry: model index, -1 not loaded yet, -2 unusable
+ArrayList     g_hNSDictName;                     // per dictionary entry: model path
 
 enum struct PaintData
 {
@@ -1660,21 +1663,18 @@ enum PaintSurface
 {
     PaintSurface_World,
     PaintSurface_StaticProp,
-    PaintSurface_Entity,
-    PaintSurface_NonSolidStaticProp
+    PaintSurface_Entity
 }
 
 // "World Decal" only reaches world brushes, so the decal type follows the surface under pos:
-// - static props: traces report them as the world (entity 0) with hitbox = static prop index + 1. A
-//   "Projected Decal" is sent: the client traces it again and hands static prop hits to the static prop
-//   manager, so the decal is applied to the prop.
+// - static props: traces report them as the world (entity 0) with hitbox = static prop index + 1. An
+//   "Entity Decal" addressed to the world with that hitbox is handed to the static prop directly, without
+//   a trace on the client (a "Projected Decal" is lost on very large triangles). Props the trace does not
+//   reach (no collision, or collision that does not cover the visible surface) are found in the
+//   plugin's own copy of the props' visual triangles (LoadNonSolidStaticProps).
 // - entities (brush models and studio models): "Entity Decal" with the entity index. Brush
 //   models need the exact surface point, studio models get the decal projected onto their meshes along
 //   start -> origin. The decal follows the entity when it moves.
-// - non-solid static props: no trace reaches them (they are not in the spatial partition, neither on the
-//   server nor on the client), but an "Entity Decal" addressed to the world with hitbox = static prop
-//   index + 1 is handed to the static prop directly. The prop is found in the plugin's own copy of the
-//   props' visual triangles (LoadNonSolidStaticProps).
 // - world surfaces without collision: found with a visual trace (TraceVisualWorld), then a plain "World
 //   Decal" - the engine places world decals by position, collision does not matter there.
 // Only pos is needed, so redrawn and loaded paints find their surface the same way.
@@ -1685,21 +1685,6 @@ stock void TE_SetupPaintDecal(const float pos[3], int index)
 
     switch (GetPaintSurface(pos, dir, entity, hitbox))
     {
-        case PaintSurface_StaticProp:
-        {
-            float start[3], angles[3];
-            for (int i = 0; i < 3; i++)
-            {
-                start[i] = pos[i] - dir[i] * 8.0;
-            }
-            GetVectorAngles(dir, angles);
-
-            TE_Start("Projected Decal");
-            TE_WriteVector("m_vecOrigin", start);
-            TE_WriteAngles("m_angRotation", angles);
-            TE_WriteFloat("m_flDistance", 16.0);
-            TE_WriteNum("m_nIndex", index);
-        }
         case PaintSurface_Entity:
         {
             float start[3];
@@ -1715,7 +1700,7 @@ stock void TE_SetupPaintDecal(const float pos[3], int index)
             TE_WriteNum("m_nHitbox", hitbox);
             TE_WriteNum("m_nIndex", index);
         }
-        case PaintSurface_NonSolidStaticProp:
+        case PaintSurface_StaticProp:
         {
             float start[3];
             for (int i = 0; i < 3; i++)
@@ -1738,7 +1723,8 @@ stock void TE_SetupPaintDecal(const float pos[3], int index)
 }
 
 // Finds the surface pos lies on with short traces through pos along the axes. dir = projection
-// direction (into the surface, along its normal); entity / hitbox are set for PaintSurface_Entity.
+// direction (into the surface, along its normal); entity / hitbox are set for PaintSurface_Entity, hitbox
+// (static prop index + 1) for PaintSurface_StaticProp.
 stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity, int &hitbox)
 {
     float axes[6][3] = { {0.0, 0.0, -1.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0} };
@@ -1775,6 +1761,7 @@ stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity
         {
             TR_GetPlaneNormal(null, dir);
             NegateVector(dir);
+            hitbox = TR_GetHitBoxIndex();
             return PaintSurface_StaticProp;
         }
 
@@ -1839,7 +1826,7 @@ stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity
 
         if (FindNonSolidStaticSurface(pos, dir, hitbox))
         {
-            return PaintSurface_NonSolidStaticProp;
+            return PaintSurface_StaticProp;
         }
     }
 
@@ -1910,8 +1897,37 @@ stock bool TracePaint(int client, float pos[3])
         return true;
     }
 
-    float eye[3];
+    float eye[3], angles[3], fwd[3], end[3];
     GetClientEyePosition(client, eye);
+    GetClientEyeAngles(client, angles);
+    GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
+
+    // a solid static prop whose collision model does not follow its visual model (convex hulls that
+    // bridge a curved surface): paint where the ray meets the visual surface of that prop
+    for (int a = 0; a < 3; a++)
+    {
+        end[a] = pos[a] + fwd[a];
+    }
+
+    TR_TraceRayFilter(eye, end, MASK_SHOT, RayType_EndPoint, TraceEntityFilterPlayer);
+
+    if (TR_DidHit() && TR_GetEntityIndex() == 0 && TR_GetHitBoxIndex() > 0)
+    {
+        int p = TR_GetHitBoxIndex() - 1;
+
+        if (p < gI_NSPropCount && NSPropModel(p) >= 0)
+        {
+            float t = NSRayProp(p, eye, fwd, GetVectorDistance(eye, pos) + 16384.0);
+
+            if (t >= 0.0)
+            {
+                for (int a = 0; a < 3; a++)
+                {
+                    pos[a] = eye[a] + fwd[a] * t;
+                }
+            }
+        }
+    }
 
     ArrayList list = new ArrayList();
     TR_EnumerateEntities(eye, pos, PARTITION_NON_STATIC_EDICTS, RayType_EndPoint, EnumerateNonSolid, list);
@@ -1941,9 +1957,6 @@ stock bool TracePaint(int client, float pos[3])
 
     delete list;
 
-    float angles[3], fwd[3];
-    GetClientEyeAngles(client, angles);
-    GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
     TraceNonSolidStaticProps(eye, fwd, best, pos);
     TraceVisualWorld(eye, fwd, GetVectorDistance(eye, pos) - 0.5, pos);    // world surfaces without collision
 
@@ -2039,6 +2052,35 @@ void Frame_LoadVisualWorld(int serial)
     }
 
     LoadVisualWorld();
+
+    gI_NSLoadCursor = 0;
+    RequestFrame(Frame_LoadSolidPropModels, serial);
+}
+
+// The visual models of solid static props, loaded in the background with a small time budget per frame.
+// Paints use them where the collision model does not cover the visible surface (parts of a model left
+// without collision and covered by clip brushes instead, hulls that bridge curved surfaces).
+int gI_NSLoadCursor;
+
+void Frame_LoadSolidPropModels(int serial)
+{
+    if (serial != gI_BspJobSerial)
+    {
+        return;
+    }
+
+    float until = GetEngineTime() + 0.005;
+
+    while (gI_NSLoadCursor < gI_NSPropCount)
+    {
+        NSPropModel(gI_NSLoadCursor++);
+
+        if (GetEngineTime() >= until)
+        {
+            RequestFrame(Frame_LoadSolidPropModels, serial);
+            return;
+        }
+    }
 }
 
 void GetMapBspPath(char[] map, int mapSize, char[] path, int pathSize, char[] cache, int cacheSize)
@@ -2870,8 +2912,12 @@ void ResetNonSolidStaticProps()
 
     delete g_hNSModelTris;
     delete g_hNSModelBounds;
+    delete g_hNSDictModel;
+    delete g_hNSDictName;
     g_hNSModelTris   = new ArrayList();
     g_hNSModelBounds = new ArrayList(6);
+    g_hNSDictModel   = new ArrayList();
+    g_hNSDictName    = new ArrayList(ByteCountToCells(128));
     gI_NSPropCount   = 0;
     gI_NSTriCount    = 0;
 }
@@ -2952,10 +2998,22 @@ void LoadNonSolidStaticProps()
         return;
     }
 
-    ArrayList dictModel = new ArrayList();    // dict entry -> model index, -1 not loaded yet, -2 unusable
     for (int i = 0; i < dictCount; i++)
     {
-        dictModel.Push(-1);
+        char sModel[128];
+        bsp.Seek(dictOfs + 128 * i, SEEK_SET);
+        bsp.ReadString(sModel, sizeof(sModel), 128);
+        g_hNSDictName.PushString(sModel);
+        g_hNSDictModel.Push(-1);
+    }
+
+    // every prop gets the slot of its static prop index; the models of non-solid props are loaded now,
+    // those of solid props when a paint needs them (see NSPropModel)
+    ArrayList dictBounds = new ArrayList(7);    // per dictionary entry: hull mins, maxs, 1 = read (0 = not yet, -1 = failed)
+    for (int i = 0; i < dictCount; i++)
+    {
+        float empty[7];
+        dictBounds.PushArray(empty);
     }
 
     for (int i = 0; i < propCount && gI_NSPropCount < NS_MAX_PROPS; i++)
@@ -2970,52 +3028,63 @@ void LoadNonSolidStaticProps()
         bsp.Seek(propOfs + propSize * i + 30, SEEK_SET);
         bsp.ReadUint8(solid);
 
-        if (solid != PAINT_SOLID_NONE || propType < 0 || propType >= dictCount)
-        {
-            continue;
-        }
-
-        int model = dictModel.Get(propType);
-        if (model == -1)
-        {
-            char sModel[PLATFORM_MAX_PATH];
-            bsp.Seek(dictOfs + 128 * propType, SEEK_SET);
-            bsp.ReadString(sModel, sizeof(sModel), 128);
-
-            float     bounds[6];
-            ArrayList tris = LoadModelTriangles(sModel, bounds);
-
-            if (tris != null && gI_NSTriCount + tris.Length > NS_MAX_TOTAL_TRIS)
-            {
-                delete tris;
-            }
-
-            if (tris == null)
-            {
-                model = -2;
-            }
-            else
-            {
-                gI_NSTriCount += tris.Length;
-                model          = g_hNSModelTris.Push(tris);
-                g_hNSModelBounds.PushArray(bounds);
-            }
-
-            dictModel.Set(propType, model);
-        }
-
-        if (model < 0)
-        {
-            continue;
-        }
-
-        int   n = gI_NSPropCount++;
-        float fwd[3], right[3], up[3], bounds[6];
-        GetAngleVectors(angles, fwd, right, up);
-        g_hNSModelBounds.GetArray(model, bounds);
-
+        int n = gI_NSPropCount++;
         gI_NSPropIndex[n] = i;
-        gI_NSPropModel[n] = model;
+        gI_NSPropDict[n]  = propType;
+        gI_NSPropModel[n] = -2;
+        gF_NSPropRadius[n] = 0.0;
+
+        if (propType < 0 || propType >= dictCount)
+        {
+            continue;
+        }
+
+        float bounds[6];
+        if (solid == PAINT_SOLID_NONE)
+        {
+            int model = NSLoadDictModel(propType);
+            if (model < 0)
+            {
+                continue;
+            }
+
+            gI_NSPropModel[n] = model;
+            g_hNSModelBounds.GetArray(model, bounds);
+        }
+        else
+        {
+            float entry[7];
+            dictBounds.GetArray(propType, entry);
+
+            if (entry[6] == 0.0)
+            {
+                char sModel[128];
+                g_hNSDictName.GetString(propType, sModel, sizeof(sModel));
+                entry[6] = ReadModelBounds(sModel, bounds) ? 1.0 : -1.0;
+
+                for (int a = 0; a < 6; a++)
+                {
+                    entry[a] = bounds[a];
+                }
+
+                dictBounds.SetArray(propType, entry);
+            }
+
+            if (entry[6] < 0.0)
+            {
+                continue;
+            }
+
+            for (int a = 0; a < 6; a++)
+            {
+                bounds[a] = entry[a];
+            }
+
+            gI_NSPropModel[n] = -1;
+        }
+
+        float fwd[3], right[3], up[3];
+        GetAngleVectors(angles, fwd, right, up);
 
         float center[3], size[3];
         for (int a = 0; a < 3; a++)
@@ -3032,8 +3101,80 @@ void LoadNonSolidStaticProps()
         gF_NSPropRadius[n] = GetVectorLength(size) * 0.5 + 1.0;
     }
 
-    delete dictModel;
+    delete dictBounds;
     delete bsp;
+}
+
+// Loads the triangles of a dictionary model once; returns its model index or -2.
+int NSLoadDictModel(int dict)
+{
+    int model = g_hNSDictModel.Get(dict);
+    if (model != -1)
+    {
+        return model;
+    }
+
+    char sModel[128];
+    g_hNSDictName.GetString(dict, sModel, sizeof(sModel));
+
+    float     bounds[6];
+    ArrayList tris = LoadModelTriangles(sModel, bounds);
+
+    if (tris != null && gI_NSTriCount + tris.Length > NS_MAX_TOTAL_TRIS)
+    {
+        delete tris;
+    }
+
+    if (tris == null)
+    {
+        model = -2;
+    }
+    else
+    {
+        gI_NSTriCount += tris.Length;
+        model          = g_hNSModelTris.Push(tris);
+        g_hNSModelBounds.PushArray(bounds);
+    }
+
+    g_hNSDictModel.Set(dict, model);
+    return model;
+}
+
+// Model index of a prop slot, loading the model of a solid prop on first use; < 0 = none.
+int NSPropModel(int p)
+{
+    if (gI_NSPropModel[p] == -1)
+    {
+        gI_NSPropModel[p] = NSLoadDictModel(gI_NSPropDict[p]);
+    }
+
+    return gI_NSPropModel[p];
+}
+
+// Hull bounds from the .mdl header (read front to back, no copy needed).
+bool ReadModelBounds(const char[] sModel, float bounds[6])
+{
+    File mdl = OpenFile(sModel, "rb", true);
+    if (mdl == null)
+    {
+        return false;
+    }
+
+    int  id, version;
+    float mins[3], maxs[3];
+    mdl.ReadInt32(id);
+    mdl.ReadInt32(version);
+    mdl.Seek(104, SEEK_SET);
+    bool ok = id == 0x54534449 && ReadFloat3(mdl, mins) && ReadFloat3(mdl, maxs);
+    delete mdl;
+
+    for (int a = 0; a < 3; a++)
+    {
+        bounds[a]     = mins[a];
+        bounds[3 + a] = maxs[a];
+    }
+
+    return ok;
 }
 
 // Model files packed into a compressed map are read through a decompressing handle that replays the
@@ -3488,118 +3629,26 @@ stock void NSLocalToWorld(int prop, const float local[3], float world[3], bool p
     }
 }
 
-// Eye ray against the visual triangles of the non-solid static props. Only triangles facing the ray
-// count (decals are projected onto those). pos is replaced when something is hit closer than maxDist.
+// Eye ray against the visual triangles of the static props whose models are loaded (all non-solid ones,
+// solid ones once needed). Only triangles facing the ray count (decals are projected onto those). pos is
+// replaced when something is hit closer than maxDist.
 stock bool TraceNonSolidStaticProps(const float start[3], const float dir[3], float maxDist, float pos[3])
 {
     float best  = maxDist;
     bool  found = false;
-    float o[3], d[3], tri[NS_TRI_BLOCK], bounds[6];
 
     for (int p = 0; p < gI_NSPropCount; p++)
     {
-        // bounding sphere
-        float radius = gF_NSPropRadius[p];
-        float cx    = gF_NSPropCenter[p][0] - start[0];
-        float cy    = gF_NSPropCenter[p][1] - start[1];
-        float cz    = gF_NSPropCenter[p][2] - start[2];
-        float along = cx * dir[0] + cy * dir[1] + cz * dir[2];
-        if (along < -radius || along > best + radius)
+        if (gI_NSPropModel[p] < 0)
         {
             continue;
         }
 
-        if (cx * cx + cy * cy + cz * cz - along * along > radius * radius)
+        float t = NSRayProp(p, start, dir, best);
+        if (t >= 0.0)
         {
-            continue;
-        }
-
-        NSWorldToLocal(p, start, o, true);
-        NSWorldToLocal(p, dir, d, false);
-
-        // hull box
-        g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
-
-        float tNear = 0.0, tFar = best;
-        bool  miss  = false;
-
-        for (int a = 0; a < 3 && !miss; a++)
-        {
-            if (FloatAbs(d[a]) < 0.000001)
-            {
-                miss = (o[a] < bounds[a] - 1.0 || o[a] > bounds[3 + a] + 1.0);
-                continue;
-            }
-
-            float t1 = (bounds[a] - 1.0 - o[a]) / d[a];
-            float t2 = (bounds[3 + a] + 1.0 - o[a]) / d[a];
-
-            if (t1 > t2)
-            {
-                float tmp = t1;
-                t1        = t2;
-                t2        = tmp;
-            }
-
-            if (t1 > tNear) tNear = t1;
-            if (t2 < tFar) tFar = t2;
-
-            miss = (tNear > tFar);
-        }
-
-        if (miss)
-        {
-            continue;
-        }
-
-        ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
-        int       n    = tris.Length;
-
-        for (int i = 0; i < n; i++)
-        {
-            tris.GetArray(i, tri);
-
-            // facing the ray?
-            if (tri[9] * d[0] + tri[10] * d[1] + tri[11] * d[2] >= 0.0)
-            {
-                continue;
-            }
-
-            // Moeller-Trumbore
-            float e1x = tri[3] - tri[0], e1y = tri[4] - tri[1], e1z = tri[5] - tri[2];
-            float e2x = tri[6] - tri[0], e2y = tri[7] - tri[1], e2z = tri[8] - tri[2];
-            float px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
-            float det = e1x * px + e1y * py + e1z * pz;
-
-            if (FloatAbs(det) < 0.0000001)
-            {
-                continue;
-            }
-
-            float inv = 1.0 / det;
-            float tx = o[0] - tri[0], ty = o[1] - tri[1], tz = o[2] - tri[2];
-            float u = (tx * px + ty * py + tz * pz) * inv;
-
-            if (u < 0.0 || u > 1.0)
-            {
-                continue;
-            }
-
-            float qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-            float v = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
-
-            if (v < 0.0 || u + v > 1.0)
-            {
-                continue;
-            }
-
-            float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-
-            if (t > 0.0 && t < best)
-            {
-                best  = t;
-                found = true;
-            }
+            best  = t;
+            found = true;
         }
     }
 
@@ -3614,8 +3663,124 @@ stock bool TraceNonSolidStaticProps(const float start[3], const float dir[3], fl
     return found;
 }
 
-// Is pos on a triangle of a non-solid static prop? dir = projection direction (into the surface),
-// hitbox = static prop index + 1 (what "Entity Decal" expects for static props).
+// Distance along the ray to the nearest visual triangle of one prop (facing the ray, closer than maxDist),
+// or -1.0. The prop's model must be loaded.
+stock float NSRayProp(int p, const float start[3], const float dir[3], float maxDist)
+{
+    float best = maxDist;
+    bool  found = false;
+    float o[3], d[3], tri[NS_TRI_BLOCK], bounds[6];
+
+    // bounding sphere
+    float radius = gF_NSPropRadius[p];
+    float cx    = gF_NSPropCenter[p][0] - start[0];
+    float cy    = gF_NSPropCenter[p][1] - start[1];
+    float cz    = gF_NSPropCenter[p][2] - start[2];
+    float along = cx * dir[0] + cy * dir[1] + cz * dir[2];
+    if (along < -radius || along > best + radius)
+    {
+        return -1.0;
+    }
+
+    if (cx * cx + cy * cy + cz * cz - along * along > radius * radius)
+    {
+        return -1.0;
+    }
+
+    NSWorldToLocal(p, start, o, true);
+    NSWorldToLocal(p, dir, d, false);
+
+    // hull box
+    g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
+
+    float tNear = 0.0, tFar = best;
+    bool  miss  = false;
+
+    for (int a = 0; a < 3 && !miss; a++)
+    {
+        if (FloatAbs(d[a]) < 0.000001)
+        {
+            miss = (o[a] < bounds[a] - 1.0 || o[a] > bounds[3 + a] + 1.0);
+            continue;
+        }
+
+        float t1 = (bounds[a] - 1.0 - o[a]) / d[a];
+        float t2 = (bounds[3 + a] + 1.0 - o[a]) / d[a];
+
+        if (t1 > t2)
+        {
+            float tmp = t1;
+            t1        = t2;
+            t2        = tmp;
+        }
+
+        if (t1 > tNear) tNear = t1;
+        if (t2 < tFar) tFar = t2;
+
+        miss = (tNear > tFar);
+    }
+
+    if (miss)
+    {
+        return -1.0;
+    }
+
+    ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
+    int       n    = tris.Length;
+
+    for (int i = 0; i < n; i++)
+    {
+        tris.GetArray(i, tri);
+
+        // facing the ray?
+        if (tri[9] * d[0] + tri[10] * d[1] + tri[11] * d[2] >= 0.0)
+        {
+            continue;
+        }
+
+        // Moeller-Trumbore
+        float e1x = tri[3] - tri[0], e1y = tri[4] - tri[1], e1z = tri[5] - tri[2];
+        float e2x = tri[6] - tri[0], e2y = tri[7] - tri[1], e2z = tri[8] - tri[2];
+        float px = d[1] * e2z - d[2] * e2y, py = d[2] * e2x - d[0] * e2z, pz = d[0] * e2y - d[1] * e2x;
+        float det = e1x * px + e1y * py + e1z * pz;
+
+        if (FloatAbs(det) < 0.0000001)
+        {
+            continue;
+        }
+
+        float inv = 1.0 / det;
+        float tx = o[0] - tri[0], ty = o[1] - tri[1], tz = o[2] - tri[2];
+        float u = (tx * px + ty * py + tz * pz) * inv;
+
+        if (u < 0.0 || u > 1.0)
+        {
+            continue;
+        }
+
+        float qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+        float v = (d[0] * qx + d[1] * qy + d[2] * qz) * inv;
+
+        if (v < 0.0 || u + v > 1.0)
+        {
+            continue;
+        }
+
+        float t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+
+        if (t > 0.0 && t < best)
+        {
+            best  = t;
+            found = true;
+        }
+    }
+
+    return found ? best : -1.0;
+}
+
+// Is pos on a visual triangle of a static prop (models of solid props near pos are loaded as needed)?
+// dir = projection direction (into the surface), hitbox = static prop index + 1 (what "Entity Decal"
+// expects for static props).
 stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitbox)
 {
     float best  = 0.5;
@@ -3629,12 +3794,31 @@ stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitb
         float cy = pos[1] - gF_NSPropCenter[p][1];
         float cz = pos[2] - gF_NSPropCenter[p][2];
 
-        if (cx * cx + cy * cy + cz * cz > radius * radius)
+        if (gI_NSPropModel[p] == -2 || cx * cx + cy * cy + cz * cz > radius * radius)
         {
             continue;
         }
 
         NSWorldToLocal(p, pos, local, true);
+
+        // hull box before the (possibly first) model load
+        if (gI_NSPropModel[p] >= 0)
+        {
+            g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
+
+            if (local[0] < bounds[0] - 1.0 || local[0] > bounds[3] + 1.0 ||
+                local[1] < bounds[1] - 1.0 || local[1] > bounds[4] + 1.0 ||
+                local[2] < bounds[2] - 1.0 || local[2] > bounds[5] + 1.0)
+            {
+                continue;
+            }
+        }
+
+        if (NSPropModel(p) < 0)
+        {
+            continue;
+        }
+
         g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
 
         if (local[0] < bounds[0] - 1.0 || local[0] > bounds[3] + 1.0 ||
