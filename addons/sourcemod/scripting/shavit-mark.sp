@@ -385,9 +385,6 @@ public void OnConVarChanged(ConVar convar, const char[] oldValue, const char[] n
 
 public void OnMapStart()
 {
-    LoadNonSolidStaticProps();
-    LoadVisualWorld();
-
     // Clear paint data for all clients on map change
     for (int i = 1; i <= MaxClients; i++)
     {
@@ -415,6 +412,9 @@ public void OnMapStart()
     }
 
     AddFilesToDownloadsTable();
+
+    // last, so the paint materials are always precached
+    LoadMapSurfaces();
 }
 
 public void OnClientConnected(int client)
@@ -1959,6 +1959,888 @@ stock bool TracePaint(int client, float pos[3])
 // The eye ray and stored paint positions are tested against those triangles.
 // ---------------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------------
+// Compressed maps
+//
+// Maps repacked with "bspzip -repack -compress" store their lumps LZMA compressed: the fourth field of
+// a lump header holds the uncompressed size and the data starts with Valve's "LZMA" header (id, size,
+// packed size, 5 property bytes) followed by a raw LZMA stream. Game lumps are compressed one by one
+// (flag 1). The loaders read plain lumps, so for such a map the lumps they use are decompressed once
+// into data/shavit-mark/<map>.lumps, a file with the BSP layout that holds only those lumps, and that
+// file is reused on later loads of the same map.
+//
+// Decompressing takes seconds, longer than a callback may run, so the cache is built over several
+// frames with a small time budget each; the surfaces are loaded once it is complete.
+// ---------------------------------------------------------------------------------------------------
+
+#define BSP_IDENT           0x50534256   // "VBSP"
+#define BSP_GAMELUMP_SPRP   0x73707270   // "sprp"
+#define BSP_CACHE_MARKER    0x31435753   // "SWC1", stored in the fourCC field of lump 0 of a cache file
+#define BSP_CACHE_HEADER    260          // cells: ident, version, 64 lumps, map revision, map file size
+#define BSP_JOB_FRAME_TIME  0.008        // seconds of decompression per frame
+#define LZMA_IDENT          0x414D5A4C   // "LZMA"
+#define LZMA_MAX_SIZE       12582912     // largest lump that can be decompressed (size of the buffer)
+
+int gI_BspUsedLumps[] = { 1, 3, 5, 6, 7, 10, 12, 13, 14, 16, 26, 33 };
+
+// cache build job
+File  g_hBspJobIn;
+File  g_hBspJobOut;
+int   gI_BspJobSerial;
+int   gI_BspJobItem;       // index into gI_BspUsedLumps, then the static prop game lump
+int   gI_BspJobOutOfs;     // where the current item starts in the cache file
+int   gI_BspJobVersion;    // lump version of the current item
+int   gI_BspJobHeader[BSP_CACHE_HEADER];
+bool  gB_BspJobDecoding;   // an LZMA block of the current item is being decoded
+float gF_BspJobStart;
+char  gS_BspJobPath[PLATFORM_MAX_PATH];
+char  gS_BspJobMap[PLATFORM_MAX_PATH];
+
+// Loads the surfaces of the current map now or, for a compressed map without cache, after the cache
+// build job is done.
+void LoadMapSurfaces()
+{
+    AbortBspJob();
+    ResetNonSolidStaticProps();
+    FreeVisualWorld();
+    gI_BspJobSerial++;
+
+    if (StartBspJob())
+    {
+        return;
+    }
+
+    LoadSurfacesLater();
+}
+
+// Each loader runs in its own frame: on big maps both together can take longer than a callback may run.
+void LoadSurfacesLater()
+{
+    RequestFrame(Frame_LoadNonSolidStaticProps, gI_BspJobSerial);
+}
+
+void Frame_LoadNonSolidStaticProps(int serial)
+{
+    if (serial != gI_BspJobSerial)
+    {
+        return;
+    }
+
+    LoadNonSolidStaticProps();
+
+    RequestFrame(Frame_LoadVisualWorld, serial);
+}
+
+void Frame_LoadVisualWorld(int serial)
+{
+    if (serial != gI_BspJobSerial)
+    {
+        return;
+    }
+
+    LoadVisualWorld();
+}
+
+void GetMapBspPath(char[] map, int mapSize, char[] path, int pathSize, char[] cache, int cacheSize)
+{
+    GetCurrentMap(map, mapSize);
+    FormatEx(path, pathSize, "maps/%s.bsp", map);
+
+    char sFile[PLATFORM_MAX_PATH];
+    strcopy(sFile, sizeof(sFile), map);
+    ReplaceString(sFile, sizeof(sFile), "/", "_");
+    BuildPath(Path_SM, cache, cacheSize, "data/shavit-mark/%s.lumps", sFile);
+}
+
+// The map file is opened directly when it is a loose file under the game directory: reads through the
+// engine file system cost several times more and the loaders read field by field. Maps elsewhere in
+// the search path (download, custom) go through the engine file system.
+File OpenMapFile(const char[] path)
+{
+    File bsp = OpenFile(path, "rb");
+    if (bsp == null)
+    {
+        bsp = OpenFile(path, "rb", true);
+    }
+
+    return bsp;
+}
+
+// Opens the BSP of the current map for the loaders, positioned at 0. Maps with compressed lumps are
+// served from the cache file; null while it does not exist.
+File OpenMapBsp()
+{
+    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH], sCache[PLATFORM_MAX_PATH];
+    GetMapBspPath(sMap, sizeof(sMap), sPath, sizeof(sPath), sCache, sizeof(sCache));
+
+    File bsp = OpenMapFile(sPath);
+    if (bsp == null)
+    {
+        return null;
+    }
+
+    if (!BspHasCompressedLumps(bsp))
+    {
+        bsp.Seek(0, SEEK_SET);
+        return bsp;
+    }
+
+    delete bsp;
+
+    File cache = OpenFile(sCache, "rb");
+    if (cache != null && !IsValidBspCache(cache, FileSize(sPath, true)))
+    {
+        delete cache;
+    }
+
+    if (cache != null)
+    {
+        cache.Seek(0, SEEK_SET);
+    }
+
+    return cache;
+}
+
+// Starts the cache build when the map has compressed lumps and no valid cache. Returns true when the
+// job runs (the surfaces are loaded at its end).
+bool StartBspJob()
+{
+    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH], sCache[PLATFORM_MAX_PATH];
+    GetMapBspPath(sMap, sizeof(sMap), sPath, sizeof(sPath), sCache, sizeof(sCache));
+
+    File bsp = OpenMapFile(sPath);
+    if (bsp == null || !BspHasCompressedLumps(bsp))
+    {
+        delete bsp;
+        return false;
+    }
+
+    int mapSize = FileSize(sPath, true);
+
+    File cache = OpenFile(sCache, "rb");
+    if (cache != null)
+    {
+        bool valid = IsValidBspCache(cache, mapSize);
+        delete cache;
+
+        if (valid)
+        {
+            delete bsp;
+            return false;
+        }
+    }
+
+    char sDir[PLATFORM_MAX_PATH];
+    BuildPath(Path_SM, sDir, sizeof(sDir), "data/shavit-mark");
+    if (!DirExists(sDir))
+    {
+        CreateDirectory(sDir, 511);
+    }
+
+    File out = OpenFile(sCache, "wb");
+    if (out == null)
+    {
+        delete bsp;
+        LogError("Could not write %s, painting on surfaces without collision is not available on %s", sCache, sMap);
+        return false;
+    }
+
+    // the real header is written at the end, so an interrupted build is not accepted as cache
+    for (int i = 0; i < BSP_CACHE_HEADER; i++)
+    {
+        gI_BspJobHeader[i] = 0;
+    }
+
+    out.Write(gI_BspJobHeader, BSP_CACHE_HEADER, 4);
+
+    bsp.Seek(4, SEEK_SET);
+    bsp.ReadInt32(gI_BspJobHeader[1]);
+    bsp.Seek(8 + 16 * 64, SEEK_SET);
+    bsp.ReadInt32(gI_BspJobHeader[BSP_CACHE_HEADER - 2]);
+    gI_BspJobHeader[0]                    = BSP_IDENT;
+    gI_BspJobHeader[2 + 3]                = BSP_CACHE_MARKER;
+    gI_BspJobHeader[BSP_CACHE_HEADER - 1] = mapSize;
+
+    g_hBspJobIn       = bsp;
+    g_hBspJobOut      = out;
+    gI_BspJobItem     = 0;
+    gB_BspJobDecoding = false;
+    gF_BspJobStart    = GetEngineTime();
+    strcopy(gS_BspJobPath, sizeof(gS_BspJobPath), sCache);
+    strcopy(gS_BspJobMap, sizeof(gS_BspJobMap), sMap);
+
+    RequestFrame(BspJobFrame, ++gI_BspJobSerial);
+    return true;
+}
+
+void AbortBspJob()
+{
+    if (g_hBspJobOut == null)
+    {
+        return;
+    }
+
+    delete g_hBspJobIn;
+    delete g_hBspJobOut;
+    DeleteFile(gS_BspJobPath);
+    gI_BspJobSerial++;
+}
+
+void BspJobFrame(int serial)
+{
+    if (serial != gI_BspJobSerial || g_hBspJobOut == null)
+    {
+        return;
+    }
+
+    float until = GetEngineTime() + BSP_JOB_FRAME_TIME;
+
+    while (GetEngineTime() < until)
+    {
+        int result = BspJobStep(until);
+
+        if (result < 0)
+        {
+            LogError("Could not decompress the lumps of %s, painting on surfaces without collision is not available on this map", gS_BspJobMap);
+            AbortBspJob();
+            return;
+        }
+
+        if (result > 0)
+        {
+            g_hBspJobOut.Seek(0, SEEK_SET);
+            g_hBspJobOut.Write(gI_BspJobHeader, BSP_CACHE_HEADER, 4);
+            delete g_hBspJobIn;
+            delete g_hBspJobOut;
+
+            LogMessage("Decompressed the lumps of %s in %.1f s (%s)", gS_BspJobMap, GetEngineTime() - gF_BspJobStart, gS_BspJobPath);
+            LoadSurfacesLater();
+            return;
+        }
+    }
+
+    RequestFrame(BspJobFrame, serial);
+}
+
+// Works on the current item until it is done or the time is up. Returns 1 when the cache is complete,
+// 0 to continue, -1 on error.
+int BspJobStep(float until)
+{
+    File bsp = g_hBspJobIn;
+    File out = g_hBspJobOut;
+    int  numLumps = sizeof(gI_BspUsedLumps);
+
+    if (gB_BspJobDecoding)
+    {
+        int result = LzmaRun(until);
+        if (result <= 0)
+        {
+            return result;
+        }
+
+        WriteLzmaOutput(out);
+        gB_BspJobDecoding = false;
+        FinishBspJobItem(gI_LzOutSize);
+        return 0;
+    }
+
+    if (gI_BspJobItem > numLumps)
+    {
+        return 1;
+    }
+
+    int ofs, len, compressed;
+
+    if (gI_BspJobItem < numLumps)
+    {
+        bsp.Seek(8 + 16 * gI_BspUsedLumps[gI_BspJobItem], SEEK_SET);
+        bsp.ReadInt32(ofs);
+        bsp.ReadInt32(len);
+        bsp.ReadInt32(gI_BspJobVersion);
+        bsp.ReadInt32(compressed);
+
+        if (len <= 0)
+        {
+            gI_BspJobItem++;
+            return 0;
+        }
+
+        gI_BspJobOutOfs = out.Position;
+    }
+    else
+    {
+        // static prop game lump: a directory with only this entry, the data right behind it
+        int id, flags, version;
+        if (!FindStaticPropGameLump(bsp, id, flags, version, ofs, len))
+        {
+            gI_BspJobItem++;
+            return 0;
+        }
+
+        bsp.Seek(8 + 16 * 35 + 8, SEEK_SET);
+        bsp.ReadInt32(gI_BspJobVersion);
+        compressed = flags & 1;
+
+        gI_BspJobOutOfs = out.Position;
+        out.WriteInt32(1);
+        out.WriteInt32(id);
+        out.WriteInt16(0);
+        out.WriteInt16(version);
+        out.WriteInt32(gI_BspJobOutOfs + 20);
+        out.WriteInt32(0);
+    }
+
+    if (compressed == 0)
+    {
+        int size = CopyRawData(bsp, ofs, len, out);
+        if (size < 0)
+        {
+            return -1;
+        }
+
+        FinishBspJobItem(size);
+        return 0;
+    }
+
+    if (!LzmaBegin(bsp, ofs))
+    {
+        return -1;
+    }
+
+    gB_BspJobDecoding = true;
+    return 0;
+}
+
+// Fills in the header entry of the finished item (size = data bytes written) and moves on.
+void FinishBspJobItem(int size)
+{
+    File out = g_hBspJobOut;
+    int  lump;
+
+    if (gI_BspJobItem < sizeof(gI_BspUsedLumps))
+    {
+        lump = gI_BspUsedLumps[gI_BspJobItem];
+    }
+    else
+    {
+        lump = 35;
+        out.Seek(gI_BspJobOutOfs + 16, SEEK_SET);
+        out.WriteInt32(size);
+        out.Seek(0, SEEK_END);
+        size += 20;
+    }
+
+    gI_BspJobHeader[2 + 4 * lump]     = gI_BspJobOutOfs;
+    gI_BspJobHeader[2 + 4 * lump + 1] = size;
+    gI_BspJobHeader[2 + 4 * lump + 2] = gI_BspJobVersion;
+
+    while (out.Position % 4 != 0)
+    {
+        out.WriteInt8(0);
+    }
+
+    gI_BspJobItem++;
+}
+
+bool BspHasCompressedLumps(File bsp)
+{
+    int ident, value;
+    bsp.Seek(0, SEEK_SET);
+    bsp.ReadInt32(ident);
+
+    if (ident != BSP_IDENT)
+    {
+        return false;
+    }
+
+    for (int i = 0; i < sizeof(gI_BspUsedLumps); i++)
+    {
+        bsp.Seek(8 + 16 * gI_BspUsedLumps[i] + 12, SEEK_SET);
+        bsp.ReadInt32(value);
+
+        if (value != 0)
+        {
+            return true;
+        }
+    }
+
+    int id, flags, version, ofs, len;
+    return FindStaticPropGameLump(bsp, id, flags, version, ofs, len) && (flags & 1);
+}
+
+// Reads the game lump directory (35) and returns the 'sprp' entry.
+bool FindStaticPropGameLump(File bsp, int &id, int &flags, int &version, int &ofs, int &len)
+{
+    int lumpOfs, lumpLen, count;
+    bsp.Seek(8 + 16 * 35, SEEK_SET);
+    bsp.ReadInt32(lumpOfs);
+    bsp.ReadInt32(lumpLen);
+
+    if (lumpLen < 4)
+    {
+        return false;
+    }
+
+    bsp.Seek(lumpOfs, SEEK_SET);
+    bsp.ReadInt32(count);
+
+    for (int i = 0; i < count && i < 1024; i++)
+    {
+        bsp.ReadInt32(id);
+        bsp.ReadUint16(flags);
+        bsp.ReadUint16(version);
+        bsp.ReadInt32(ofs);
+        bsp.ReadInt32(len);
+
+        if (id == BSP_GAMELUMP_SPRP)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool IsValidBspCache(File cache, int mapSize)
+{
+    int ident, marker, size;
+    cache.Seek(0, SEEK_SET);
+    cache.ReadInt32(ident);
+    cache.Seek(8 + 12, SEEK_SET);
+    cache.ReadInt32(marker);
+    cache.Seek(4 * (BSP_CACHE_HEADER - 1), SEEK_SET);
+    cache.ReadInt32(size);
+
+    return ident == BSP_IDENT && marker == BSP_CACHE_MARKER && size == mapSize;
+}
+
+int CopyRawData(File bsp, int ofs, int len, File out)
+{
+    int buffer[4096];
+    bsp.Seek(ofs, SEEK_SET);
+
+    for (int left = len; left > 0; )
+    {
+        int read = bsp.Read(buffer, left < sizeof(buffer) ? left : sizeof(buffer), 1);
+        if (read <= 0)
+        {
+            return -1;
+        }
+
+        out.Write(buffer, read, 1);
+        left -= read;
+    }
+
+    return len;
+}
+
+void WriteLzmaOutput(File out)
+{
+    int cells[1024];
+    int size = gI_LzOutSize;
+    int i = 0;
+
+    while (i + 4 <= size)
+    {
+        int n = 0;
+        for (; n < sizeof(cells) && i + 4 <= size; n++, i += 4)
+        {
+            cells[n] = (gS_LzOut[i] & 0xFF) | ((gS_LzOut[i + 1] & 0xFF) << 8) | ((gS_LzOut[i + 2] & 0xFF) << 16) | ((gS_LzOut[i + 3] & 0xFF) << 24);
+        }
+
+        out.Write(cells, n, 4);
+    }
+
+    for (; i < size; i++)
+    {
+        out.WriteInt8(gS_LzOut[i] & 0xFF);
+    }
+}
+
+// LZMA decoder (port of the public domain reference decoder LzmaSpec.cpp by Igor Pavlov), resumable:
+// LzmaBegin reads the Valve header and sets up the state, LzmaRun decodes until the time is up. The
+// output buffer is the dictionary; a stream ends at the known size or at the end marker.
+
+#define LZ_ISMATCH      0       // 12 states << 4 pos states
+#define LZ_ISREP        192
+#define LZ_ISREPG0      204
+#define LZ_ISREPG1      216
+#define LZ_ISREPG2      228
+#define LZ_ISREP0LONG   240     // 12 << 4
+#define LZ_POSSLOT      432     // 4 length states x 64
+#define LZ_POSDEC       688     // 1 + 114
+#define LZ_ALIGN        803     // 16
+#define LZ_LEN          819     // choice, choice 2, low 16 x 8, mid 16 x 8, high 256
+#define LZ_REPLEN       1333
+#define LZ_LITERAL      1847    // 0x300 << (lc + lp)
+#define LZ_MAX_LCLP     4
+
+char gS_LzOut[LZMA_MAX_SIZE];
+int  gI_LzOutSize;
+int  gI_LzProbs[LZ_LITERAL + (0x300 << LZ_MAX_LCLP)];
+File g_hLzIn;
+int  gI_LzInBuf[4096];
+int  gI_LzInPos;
+int  gI_LzInCount;
+int  gI_LzInLeft;
+int  gI_LzRange;
+int  gI_LzCode;
+int  gI_LzLc;
+int  gI_LzLpMask;
+int  gI_LzPbMask;
+int  gI_LzState;
+int  gI_LzRep[4];
+int  gI_LzPos;
+
+int LzReadByte()
+{
+    if (gI_LzInPos >= gI_LzInCount)
+    {
+        gI_LzInPos   = 0;
+        gI_LzInCount = 0;
+
+        if (gI_LzInLeft > 0)
+        {
+            gI_LzInCount = g_hLzIn.Read(gI_LzInBuf, gI_LzInLeft < sizeof(gI_LzInBuf) ? gI_LzInLeft : sizeof(gI_LzInBuf), 1);
+        }
+
+        if (gI_LzInCount <= 0)
+        {
+            gI_LzInCount = 0;
+            return 0;
+        }
+
+        gI_LzInLeft -= gI_LzInCount;
+    }
+
+    return gI_LzInBuf[gI_LzInPos++] & 0xFF;
+}
+
+int LzBit(int p)
+{
+    int prob  = gI_LzProbs[p];
+    int bound = (gI_LzRange >>> 11) * prob;
+    int bit;
+
+    if ((gI_LzCode ^ cellmin) < (bound ^ cellmin))    // unsigned compare
+    {
+        gI_LzRange    = bound;
+        gI_LzProbs[p] = prob + ((2048 - prob) >> 5);
+        bit = 0;
+    }
+    else
+    {
+        gI_LzRange   -= bound;
+        gI_LzCode    -= bound;
+        gI_LzProbs[p] = prob - (prob >> 5);
+        bit = 1;
+    }
+
+    if ((gI_LzRange >>> 24) == 0)
+    {
+        gI_LzRange <<= 8;
+        gI_LzCode = (gI_LzCode << 8) | LzReadByte();
+    }
+
+    return bit;
+}
+
+int LzDirectBits(int numBits)
+{
+    int res = 0;
+    for (int i = 0; i < numBits; i++)
+    {
+        gI_LzRange = gI_LzRange >>> 1;
+        gI_LzCode -= gI_LzRange;
+        int t = 0 - (gI_LzCode >>> 31);
+        gI_LzCode += gI_LzRange & t;
+
+        if ((gI_LzRange >>> 24) == 0)
+        {
+            gI_LzRange <<= 8;
+            gI_LzCode = (gI_LzCode << 8) | LzReadByte();
+        }
+
+        res = (res << 1) + t + 1;
+    }
+
+    return res;
+}
+
+int LzTree(int base, int numBits)
+{
+    int m = 1;
+    for (int i = 0; i < numBits; i++)
+    {
+        m = (m << 1) + LzBit(base + m);
+    }
+
+    return m - (1 << numBits);
+}
+
+int LzTreeReverse(int base, int numBits)
+{
+    int m = 1, symbol = 0;
+    for (int i = 0; i < numBits; i++)
+    {
+        int bit = LzBit(base + m);
+        m = (m << 1) + bit;
+        symbol |= bit << i;
+    }
+
+    return symbol;
+}
+
+int LzLength(int base, int posState)
+{
+    if (LzBit(base) == 0)
+    {
+        return LzTree(base + 2 + (posState << 3), 3);
+    }
+
+    if (LzBit(base + 1) == 0)
+    {
+        return 8 + LzTree(base + 130 + (posState << 3), 3);
+    }
+
+    return 16 + LzTree(base + 258, 8);
+}
+
+int LzDistance(int len)
+{
+    int posSlot = LzTree(LZ_POSSLOT + ((len < 3 ? len : 3) << 6), 6);
+    if (posSlot < 4)
+    {
+        return posSlot;
+    }
+
+    int numDirectBits = (posSlot >> 1) - 1;
+    int dist = (2 | (posSlot & 1)) << numDirectBits;
+
+    if (posSlot < 14)
+    {
+        return dist + LzTreeReverse(LZ_POSDEC + dist - posSlot, numDirectBits);
+    }
+
+    dist += LzDirectBits(numDirectBits - 4) << 4;
+    return dist + LzTreeReverse(LZ_ALIGN, 4);
+}
+
+// Reads the Valve LZMA header at ofs and prepares decoding into gS_LzOut.
+bool LzmaBegin(File input, int ofs)
+{
+    int id, size, packed, props;
+    input.Seek(ofs, SEEK_SET);
+    input.ReadInt32(id);
+    input.ReadInt32(size);
+    input.ReadInt32(packed);
+    input.ReadUint8(props);
+    input.Seek(ofs + 17, SEEK_SET);    // skip the dictionary size, the whole output is the dictionary
+
+    if (id != LZMA_IDENT || size <= 0 || size > LZMA_MAX_SIZE || packed <= 0 || props >= 9 * 5 * 5)
+    {
+        return false;
+    }
+
+    int lc = props % 9;
+    int lp = (props / 9) % 5;
+    int pb = props / 45;
+
+    if (lc + lp > LZ_MAX_LCLP)
+    {
+        return false;
+    }
+
+    int numProbs = LZ_LITERAL + (0x300 << (lc + lp));
+    for (int i = 0; i < numProbs; i++)
+    {
+        gI_LzProbs[i] = 1024;
+    }
+
+    g_hLzIn      = input;
+    gI_LzInPos   = 0;
+    gI_LzInCount = 0;
+    gI_LzInLeft  = packed;
+
+    // range decoder: a zero byte, then the code (big endian)
+    if (LzReadByte() != 0)
+    {
+        return false;
+    }
+
+    gI_LzCode = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        gI_LzCode = (gI_LzCode << 8) | LzReadByte();
+    }
+
+    gI_LzRange   = -1;
+    gI_LzLc      = lc;
+    gI_LzLpMask  = (1 << lp) - 1;
+    gI_LzPbMask  = (1 << pb) - 1;
+    gI_LzState   = 0;
+    gI_LzRep[0]  = 0;
+    gI_LzRep[1]  = 0;
+    gI_LzRep[2]  = 0;
+    gI_LzRep[3]  = 0;
+    gI_LzPos     = 0;
+    gI_LzOutSize = size;
+    return true;
+}
+
+// Returns 1 when the block is complete, 0 when the time ran out, -1 on corrupt data.
+int LzmaRun(float until)
+{
+    int state = gI_LzState;
+    int rep0 = gI_LzRep[0], rep1 = gI_LzRep[1], rep2 = gI_LzRep[2], rep3 = gI_LzRep[3];
+    int pos = gI_LzPos;
+    int outSize = gI_LzOutSize;
+    int lc = gI_LzLc;
+    int checkAt = pos + 2048;
+    int result = 1;
+
+    while (pos < outSize)
+    {
+        if (pos >= checkAt)
+        {
+            if (GetEngineTime() >= until)
+            {
+                result = 0;
+                break;
+            }
+
+            checkAt = pos + 2048;
+        }
+
+        int posState = pos & gI_LzPbMask;
+
+        if (LzBit(LZ_ISMATCH + (state << 4) + posState) == 0)
+        {
+            int prev   = (pos > 0) ? (gS_LzOut[pos - 1] & 0xFF) : 0;
+            int probs  = LZ_LITERAL + 0x300 * (((pos & gI_LzLpMask) << lc) + (prev >> (8 - lc)));
+            int symbol = 1;
+
+            if (state >= 7)
+            {
+                int matchByte = gS_LzOut[pos - rep0 - 1] & 0xFF;
+                do
+                {
+                    int matchBit = (matchByte >> 7) & 1;
+                    matchByte <<= 1;
+                    int bit = LzBit(probs + ((1 + matchBit) << 8) + symbol);
+                    symbol = (symbol << 1) | bit;
+
+                    if (matchBit != bit)
+                    {
+                        break;
+                    }
+                }
+                while (symbol < 0x100);
+            }
+
+            while (symbol < 0x100)
+            {
+                symbol = (symbol << 1) | LzBit(probs + symbol);
+            }
+
+            gS_LzOut[pos++] = symbol - 0x100;
+            state = (state < 4) ? 0 : ((state < 10) ? state - 3 : state - 6);
+            continue;
+        }
+
+        int len;
+        if (LzBit(LZ_ISREP + state) != 0)
+        {
+            if (pos == 0)
+            {
+                return -1;
+            }
+
+            if (LzBit(LZ_ISREPG0 + state) == 0)
+            {
+                if (LzBit(LZ_ISREP0LONG + (state << 4) + posState) == 0)
+                {
+                    state = (state < 7) ? 9 : 11;
+                    gS_LzOut[pos] = gS_LzOut[pos - rep0 - 1];
+                    pos++;
+                    continue;
+                }
+            }
+            else
+            {
+                int dist;
+                if (LzBit(LZ_ISREPG1 + state) == 0)
+                {
+                    dist = rep1;
+                }
+                else
+                {
+                    if (LzBit(LZ_ISREPG2 + state) == 0)
+                    {
+                        dist = rep2;
+                    }
+                    else
+                    {
+                        dist = rep3;
+                        rep3 = rep2;
+                    }
+
+                    rep2 = rep1;
+                }
+
+                rep1 = rep0;
+                rep0 = dist;
+            }
+
+            len   = LzLength(LZ_REPLEN, posState);
+            state = (state < 7) ? 8 : 11;
+        }
+        else
+        {
+            rep3  = rep2;
+            rep2  = rep1;
+            rep1  = rep0;
+            len   = LzLength(LZ_LEN, posState);
+            state = (state < 7) ? 7 : 10;
+            rep0  = LzDistance(len);
+
+            if (rep0 == -1)    // end marker
+            {
+                if (pos != outSize)
+                {
+                    return -1;
+                }
+
+                break;
+            }
+
+            if (rep0 < 0 || rep0 >= pos)
+            {
+                return -1;
+            }
+        }
+
+        len += 2;
+        if (len > outSize - pos)
+        {
+            len = outSize - pos;
+        }
+
+        for (int src = pos - rep0 - 1, end = pos + len; pos < end; pos++, src++)
+        {
+            gS_LzOut[pos] = gS_LzOut[src];
+        }
+    }
+
+    gI_LzState  = state;
+    gI_LzRep[0] = rep0;
+    gI_LzRep[1] = rep1;
+    gI_LzRep[2] = rep2;
+    gI_LzRep[3] = rep3;
+    gI_LzPos    = pos;
+    return result;
+}
+
 stock bool ReadFloat3(File file, float vec[3])
 {
     int raw;
@@ -1975,7 +2857,7 @@ stock bool ReadFloat3(File file, float vec[3])
     return true;
 }
 
-void LoadNonSolidStaticProps()
+void ResetNonSolidStaticProps()
 {
     if (g_hNSModelTris != null)
     {
@@ -1992,12 +2874,13 @@ void LoadNonSolidStaticProps()
     g_hNSModelBounds = new ArrayList(6);
     gI_NSPropCount   = 0;
     gI_NSTriCount    = 0;
+}
 
-    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
-    GetCurrentMap(sMap, sizeof(sMap));
-    FormatEx(sPath, sizeof(sPath), "maps/%s.bsp", sMap);
+void LoadNonSolidStaticProps()
+{
+    ResetNonSolidStaticProps();
 
-    File bsp = OpenFile(sPath, "rb", true);
+    File bsp = OpenMapBsp();
     if (bsp == null)
     {
         return;
@@ -2153,6 +3036,57 @@ void LoadNonSolidStaticProps()
     delete bsp;
 }
 
+// Model files packed into a compressed map are read through a decompressing handle that replays the
+// whole file on every larger backward seek. The parser seeks a lot, so the file is first copied
+// front to back into a plain file under data/shavit-mark/ and parsed from there.
+File OpenModelFile(const char[] path, const char[] ext)
+{
+    File src = OpenFile(path, "rb", true);
+    if (src == null)
+    {
+        return null;
+    }
+
+    char sCopy[PLATFORM_MAX_PATH];
+    BuildPath(Path_SM, sCopy, sizeof(sCopy), "data/shavit-mark");
+    if (!DirExists(sCopy))
+    {
+        CreateDirectory(sCopy, 511);
+    }
+
+    BuildPath(Path_SM, sCopy, sizeof(sCopy), "data/shavit-mark/model_copy.%s", ext);
+
+    File dst = OpenFile(sCopy, "wb");
+    if (dst == null)
+    {
+        src.Seek(0, SEEK_SET);
+        return src;
+    }
+
+    // ReadString with a count reads a block in one call (File.Read goes through the handle per element)
+    char block[16384];
+    int  cells[4096], read;
+    while ((read = src.ReadString(block, sizeof(block), sizeof(block) - 4)) > 0)
+    {
+        int n = read / 4;
+        for (int i = 0; i < n; i++)
+        {
+            cells[i] = (block[4 * i] & 0xFF) | ((block[4 * i + 1] & 0xFF) << 8) | ((block[4 * i + 2] & 0xFF) << 16) | ((block[4 * i + 3] & 0xFF) << 24);
+        }
+
+        dst.Write(cells, n, 4);
+
+        for (int i = 4 * n; i < read; i++)
+        {
+            dst.WriteInt8(block[i] & 0xFF);
+        }
+    }
+
+    delete src;
+    delete dst;
+    return OpenFile(sCopy, "rb");
+}
+
 // Visual triangles of a model (body 0, LOD 0) in model space. bounds = hull mins, maxs.
 ArrayList LoadModelTriangles(const char[] sModel, float bounds[6])
 {
@@ -2168,7 +3102,7 @@ ArrayList LoadModelTriangles(const char[] sModel, float bounds[6])
     sBase[len - 4] = '\0';
 
     // --- .mdl: hull and, per mesh, the index of its first vertex in the .vvd
-    File mdl = OpenFile(sModel, "rb", true);
+    File mdl = OpenModelFile(sModel, "mdl");
     if (mdl == null)
     {
         return null;
@@ -2238,7 +3172,7 @@ ArrayList LoadModelTriangles(const char[] sModel, float bounds[6])
 
     // --- .vvd: positions + normals of LOD 0
     FormatEx(sPath, sizeof(sPath), "%s.vvd", sBase);
-    File vvd = OpenFile(sPath, "rb", true);
+    File vvd = OpenModelFile(sPath, "vvd");
     if (vvd == null)
     {
         delete meshBase;
@@ -2317,7 +3251,7 @@ ArrayList LoadModelTriangles(const char[] sModel, float bounds[6])
         FormatEx(sPath, sizeof(sPath), "%s%s", sBase, sExt[i]);
         if (FileExists(sPath, true))
         {
-            vtx = OpenFile(sPath, "rb", true);
+            vtx = OpenModelFile(sPath, "vtx");
         }
     }
 
@@ -2823,11 +3757,7 @@ void LoadVisualWorld()
 {
     FreeVisualWorld();
 
-    char sMap[PLATFORM_MAX_PATH], sPath[PLATFORM_MAX_PATH];
-    GetCurrentMap(sMap, sizeof(sMap));
-    FormatEx(sPath, sizeof(sPath), "maps/%s.bsp", sMap);
-
-    File bsp = OpenFile(sPath, "rb", true);
+    File bsp = OpenMapBsp();
     if (bsp == null)
     {
         return;
@@ -3242,9 +4172,20 @@ void TraceVWNode(int node, float t0, float t1)
         return;
     }
 
+    if (node >= g_hVWNodes.Length)
+    {
+        return;
+    }
+
     int   data[3];
     float plane[4];
     g_hVWNodes.GetArray(node, data);
+
+    if (data[0] < 0 || data[0] >= g_hVWPlanes.Length)
+    {
+        return;
+    }
+
     g_hVWPlanes.GetArray(data[0], plane);
 
     float d0 = (gF_VWStart[0] + gF_VWDir[0] * t0) * plane[0] + (gF_VWStart[1] + gF_VWDir[1] * t0) * plane[1] + (gF_VWStart[2] + gF_VWDir[2] * t0) * plane[2] - plane[3];
