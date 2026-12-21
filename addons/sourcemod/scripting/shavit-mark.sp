@@ -51,9 +51,11 @@
 
 // non-solid static props (see LoadNonSolidStaticProps)
 #define NS_MAX_PROPS             4096
-#define NS_MAX_MODEL_TRIS        20000   // models above this are skipped
+#define NS_MAX_MODEL_TRIS        32768   // models above this are skipped
 #define NS_MAX_TOTAL_TRIS        400000  // all models of a map together
 #define NS_TRI_BLOCK             12      // v0, v1, v2, normal (model space)
+#define NS_MAX_MODEL_INDEX       8192
+#define NS_ENT_BLOCK             19      // entity, model, origin[3], axes[9], scale, center[3], radius
 
 /* Colour name, file name */
 char gS_PaintColors[][][64] =    // Modify this to add/change colours
@@ -180,6 +182,10 @@ ArrayList     g_hNSModelBounds;                  // per model: mins[3], maxs[3]
 int           gI_NSTriCount;
 ArrayList     g_hNSDictModel;                    // per dictionary entry: model index, -1 not loaded yet, -2 unusable
 ArrayList     g_hNSDictName;                     // per dictionary entry: model path
+StringMap     g_hNSEntModels;                    // entity model path -> model index, < 0 unusable
+int           gI_NSEntModelByIndex[NS_MAX_MODEL_INDEX]; // per model precache index: model index + 3, 0 not checked yet
+ArrayList     g_hNSModelEnts;                    // ModelEntities(): NS_ENT_BLOCK per entity
+int           gI_NSModelEntsTick = -1;
 
 enum struct PaintData
 {
@@ -1793,6 +1799,11 @@ stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity
         {
             int ent = list.Get(e);
 
+            if (EntityModel(ent) >= 0)
+            {
+                continue;    // tested against its visual model below
+            }
+
             for (int a = 0; a < sizeof(axes); a++)
             {
                 AxisRay(pos, axes[a], start, end);
@@ -1819,6 +1830,29 @@ stock PaintSurface GetPaintSurface(const float pos[3], float dir[3], int &entity
         }
 
         delete list;
+
+        // on the visual model of an entity (solid or not)?
+        ArrayList ents = ModelEntities();
+        any       data[NS_ENT_BLOCK];
+        float     best = 0.5;
+        bool      found = false;
+
+        for (int e = 0; e < ents.Length; e++)
+        {
+            ents.GetArray(e, data);
+
+            if (EntitySurface(data, pos, best, dir))
+            {
+                entity = data[0];
+                hitbox = 0;
+                found  = true;
+            }
+        }
+
+        if (found)
+        {
+            return PaintSurface_Entity;
+        }
 
         if (FindNonSolidStaticSurface(pos, dir, hitbox))
         {
@@ -1932,7 +1966,14 @@ stock bool TracePaint(int client, float pos[3])
 
     for (int e = 0; e < list.Length; e++)
     {
-        TR_ClipRayToEntity(eye, pos, MASK_ALL, RayType_EndPoint, list.Get(e));
+        int ent = list.Get(e);
+
+        if (EntityModel(ent) >= 0)
+        {
+            continue;    // tested against its visual model below
+        }
+
+        TR_ClipRayToEntity(eye, pos, MASK_ALL, RayType_EndPoint, ent);
 
         if (!TR_DidHit() || TR_StartSolid())
         {
@@ -1952,6 +1993,26 @@ stock bool TracePaint(int client, float pos[3])
     }
 
     delete list;
+
+    // studio models of entities (solid or not): their visible surface
+    ArrayList ents = ModelEntities();
+    any       data[NS_ENT_BLOCK];
+
+    for (int e = 0; e < ents.Length; e++)
+    {
+        ents.GetArray(e, data);
+        float t = EntityRay(data, eye, fwd, best + 1.0);
+
+        if (t >= 0.0 && t < best + 1.0)
+        {
+            best = t;
+
+            for (int a = 0; a < 3; a++)
+            {
+                pos[a] = eye[a] + fwd[a] * t;
+            }
+        }
+    }
 
     TraceNonSolidStaticProps(eye, fwd, best, pos);
     TraceVisualWorld(eye, fwd, GetVectorDistance(eye, pos) - 0.5, pos);    // world surfaces without collision
@@ -2079,6 +2140,32 @@ void Frame_LoadSolidPropModels(int serial)
         if (GetEngineTime() >= until)
         {
             RequestFrame(Frame_LoadSolidPropModels, serial);
+            return;
+        }
+    }
+
+    gI_NSLoadCursor = MaxClients + 1;
+    RequestFrame(Frame_LoadEntityModels, serial);
+}
+
+// The visual models of the entities, the same way (else loaded on the first paint near them).
+void Frame_LoadEntityModels(int serial)
+{
+    if (serial != gI_BspJobSerial)
+    {
+        return;
+    }
+
+    float until = GetEngineTime() + 0.005;
+    int   max   = GetMaxEntities();
+
+    while (gI_NSLoadCursor < max)
+    {
+        EntityModel(gI_NSLoadCursor++);
+
+        if (GetEngineTime() >= until)
+        {
+            RequestFrame(Frame_LoadEntityModels, serial);
             return;
         }
     }
@@ -2918,6 +3005,15 @@ void ResetNonSolidStaticProps()
     delete g_hNSModelBounds;
     delete g_hNSDictModel;
     delete g_hNSDictName;
+    delete g_hNSEntModels;
+    g_hNSEntModels   = new StringMap();
+    gI_NSModelEntsTick = -1;
+
+    for (int i = 0; i < NS_MAX_MODEL_INDEX; i++)
+    {
+        gI_NSEntModelByIndex[i] = 0;
+    }
+
     g_hNSModelTris   = new ArrayList();
     g_hNSModelBounds = new ArrayList(6);
     g_hNSDictModel   = new ArrayList();
@@ -3672,8 +3768,7 @@ stock bool TraceNonSolidStaticProps(const float start[3], const float dir[3], fl
 stock float NSRayProp(int p, const float start[3], const float dir[3], float maxDist)
 {
     float best = maxDist;
-    bool  found = false;
-    float o[3], d[3], tri[NS_TRI_BLOCK], bounds[6];
+    float o[3], d[3];
 
     // bounding sphere
     float radius = gF_NSPropRadius[p];
@@ -3694,8 +3789,19 @@ stock float NSRayProp(int p, const float start[3], const float dir[3], float max
     NSWorldToLocal(p, start, o, true);
     NSWorldToLocal(p, dir, d, false);
 
+    return NSRayModel(gI_NSPropModel[p], o, d, maxDist);
+}
+
+// Distance along a ray in model space (o, d; t keeps the world scale of d) to the nearest visual triangle
+// of a loaded model facing the ray, closer than maxDist, or -1.0.
+stock float NSRayModel(int model, const float o[3], const float d[3], float maxDist)
+{
+    float best = maxDist;
+    bool  found = false;
+    float tri[NS_TRI_BLOCK], bounds[6];
+
     // hull box
-    g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
+    g_hNSModelBounds.GetArray(model, bounds);
 
     float tNear = 0.0, tFar = best;
     bool  miss  = false;
@@ -3729,7 +3835,7 @@ stock float NSRayProp(int p, const float start[3], const float dir[3], float max
         return -1.0;
     }
 
-    ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
+    ArrayList tris = g_hNSModelTris.Get(model);
     int       n    = tris.Length;
 
     for (int i = 0; i < n; i++)
@@ -3789,7 +3895,7 @@ stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitb
 {
     float best  = 0.5;
     bool  found = false;
-    float local[3], tri[NS_TRI_BLOCK], bounds[6], normal[3];
+    float local[3], bounds[6], normal[3];
 
     for (int p = 0; p < gI_NSPropCount; p++)
     {
@@ -3823,77 +3929,349 @@ stock bool FindNonSolidStaticSurface(const float pos[3], float dir[3], int &hitb
             continue;
         }
 
-        g_hNSModelBounds.GetArray(gI_NSPropModel[p], bounds);
-
-        if (local[0] < bounds[0] - 1.0 || local[0] > bounds[3] + 1.0 ||
-            local[1] < bounds[1] - 1.0 || local[1] > bounds[4] + 1.0 ||
-            local[2] < bounds[2] - 1.0 || local[2] > bounds[5] + 1.0)
+        float dist;
+        if (!NSModelSurface(gI_NSPropModel[p], local, best, dist, normal))
         {
             continue;
         }
 
-        ArrayList tris = g_hNSModelTris.Get(gI_NSPropModel[p]);
-        int       n    = tris.Length;
+        best   = dist;
+        found  = true;
+        hitbox = gI_NSPropIndex[p] + 1;
 
-        for (int i = 0; i < n; i++)
-        {
-            tris.GetArray(i, tri);
-
-            float dist = (local[0] - tri[0]) * tri[9] + (local[1] - tri[1]) * tri[10] + (local[2] - tri[2]) * tri[11];
-            if (FloatAbs(dist) >= best)
-            {
-                continue;
-            }
-
-            // point projected onto the plane inside the triangle (0.25 units of slack at the edges)?
-            float q[3], g[3], e1[3], e2[3];
-            for (int a = 0; a < 3; a++)
-            {
-                q[a]  = local[a] - tri[9 + a] * dist;
-                e1[a] = tri[3 + a] - tri[a];
-                e2[a] = tri[6 + a] - tri[a];
-            }
-
-            GetVectorCrossProduct(e1, e2, g);
-            NormalizeVector(g, g);
-
-            bool inside = true;
-            for (int k = 0; k < 3 && inside; k++)
-            {
-                int   k1 = (k + 1) % 3;
-                float edge[3], rel[3], cross[3];
-
-                for (int a = 0; a < 3; a++)
-                {
-                    edge[a] = tri[3 * k1 + a] - tri[3 * k + a];
-                    rel[a]  = q[a] - tri[3 * k + a];
-                }
-
-                float edgeLen = GetVectorLength(edge);
-                GetVectorCrossProduct(edge, rel, cross);
-                inside = (edgeLen > 0.0 && GetVectorDotProduct(cross, g) / edgeLen >= -0.25);
-            }
-
-            if (!inside)
-            {
-                continue;
-            }
-
-            best   = FloatAbs(dist);
-            found  = true;
-            hitbox = gI_NSPropIndex[p] + 1;
-
-            for (int a = 0; a < 3; a++)
-            {
-                normal[a] = tri[9 + a];
-            }
-
-            NSLocalToWorld(p, normal, dir, false);
-            NegateVector(dir);
-        }
+        NSLocalToWorld(p, normal, dir, false);
+        NegateVector(dir);
     }
 
     return found;
+}
+
+// Is a point in model space on a visual triangle of a loaded model (closer than maxDist to its plane)?
+// dist / normal of the closest one, in model space.
+stock bool NSModelSurface(int model, const float local[3], float maxDist, float &dist, float normal[3])
+{
+    float best  = maxDist;
+    bool  found = false;
+    float tri[NS_TRI_BLOCK], bounds[6];
+
+    g_hNSModelBounds.GetArray(model, bounds);
+
+    if (local[0] < bounds[0] - 1.0 || local[0] > bounds[3] + 1.0 ||
+        local[1] < bounds[1] - 1.0 || local[1] > bounds[4] + 1.0 ||
+        local[2] < bounds[2] - 1.0 || local[2] > bounds[5] + 1.0)
+    {
+        return false;
+    }
+
+    ArrayList tris = g_hNSModelTris.Get(model);
+    int       n    = tris.Length;
+
+    for (int i = 0; i < n; i++)
+    {
+        tris.GetArray(i, tri);
+
+        float plane = (local[0] - tri[0]) * tri[9] + (local[1] - tri[1]) * tri[10] + (local[2] - tri[2]) * tri[11];
+        if (FloatAbs(plane) >= best)
+        {
+            continue;
+        }
+
+        // point projected onto the plane inside the triangle (0.25 units of slack at the edges)?
+        float q[3], g[3], e1[3], e2[3];
+        for (int a = 0; a < 3; a++)
+        {
+            q[a]  = local[a] - tri[9 + a] * plane;
+            e1[a] = tri[3 + a] - tri[a];
+            e2[a] = tri[6 + a] - tri[a];
+        }
+
+        GetVectorCrossProduct(e1, e2, g);
+        NormalizeVector(g, g);
+
+        bool inside = true;
+        for (int k = 0; k < 3 && inside; k++)
+        {
+            int   k1 = (k + 1) % 3;
+            float edge[3], rel[3], cross[3];
+
+            for (int a = 0; a < 3; a++)
+            {
+                edge[a] = tri[3 * k1 + a] - tri[3 * k + a];
+                rel[a]  = q[a] - tri[3 * k + a];
+            }
+
+            float edgeLen = GetVectorLength(edge);
+            GetVectorCrossProduct(edge, rel, cross);
+            inside = (edgeLen > 0.0 && GetVectorDotProduct(cross, g) / edgeLen >= -0.25);
+        }
+
+        if (!inside)
+        {
+            continue;
+        }
+
+        best  = FloatAbs(plane);
+        found = true;
+
+        for (int a = 0; a < 3; a++)
+        {
+            normal[a] = tri[9 + a];
+        }
+    }
+
+    dist = best;
+    return found;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Entities with a studio model whose collision does not match it (prop_dynamic without a collision
+// model and player clips around it, ...). Traces miss or stop in front of the visible surface, so the eye
+// ray and stored paint positions are tested against the visual triangles, as for static props. Only
+// models with one bone (no skeletal animation); origin, angles and scale are read when needed, so
+// moving entities work too.
+// ---------------------------------------------------------------------------------------------------
+
+// Visual model of an entity, cached per model precache index; < 0 = none or unusable.
+int EntityModel(int entity)
+{
+    if (entity <= MaxClients || !IsValidEdict(entity) || !HasEntProp(entity, Prop_Send, "m_nModelIndex"))
+    {
+        return -2;
+    }
+
+    int index = GetEntProp(entity, Prop_Send, "m_nModelIndex");
+    if (index <= 0 || index >= NS_MAX_MODEL_INDEX)
+    {
+        return -2;
+    }
+
+    if (gI_NSEntModelByIndex[index] == 0)
+    {
+        gI_NSEntModelByIndex[index] = EntityVisualModel(entity) + 3;    // stored + 3, 0 = not checked yet
+    }
+
+    return gI_NSEntModelByIndex[index] - 3;
+}
+
+// The entities with a usable visual model and their current placement, collected once per tick. The
+// spatial partition is not asked: for entities without collision its box does not cover the whole model.
+ArrayList ModelEntities()
+{
+    int tick = GetGameTickCount();
+
+    if (g_hNSModelEnts != null && tick == gI_NSModelEntsTick)
+    {
+        return g_hNSModelEnts;
+    }
+
+    if (g_hNSModelEnts == null)
+    {
+        g_hNSModelEnts = new ArrayList(NS_ENT_BLOCK);
+    }
+
+    g_hNSModelEnts.Clear();
+    gI_NSModelEntsTick = tick;
+
+    int max = GetMaxEntities();
+    any data[NS_ENT_BLOCK];
+
+    for (int ent = MaxClients + 1; ent < max; ent++)
+    {
+        int model = EntityModel(ent);
+        if (model < 0 || !IsPaintableEntity(ent))
+        {
+            continue;
+        }
+
+        float origin[3], axes[9], scale, bounds[6], center[3], size[3];
+        EntityPlacement(ent, origin, axes, scale);
+        g_hNSModelBounds.GetArray(model, bounds);
+
+        for (int a = 0; a < 3; a++)
+        {
+            center[a] = (bounds[a] + bounds[3 + a]) * 0.5 * scale;
+            size[a]   = bounds[3 + a] - bounds[a];
+        }
+
+        data[0] = ent;
+        data[1] = model;
+        data[14] = scale;
+        data[18] = (GetVectorLength(size) * 0.5 + 1.0) * scale;
+
+        for (int a = 0; a < 3; a++)
+        {
+            data[2 + a]  = origin[a];
+            data[15 + a] = origin[a] + center[0] * axes[a] + center[1] * axes[3 + a] + center[2] * axes[6 + a];
+        }
+
+        for (int a = 0; a < 9; a++)
+        {
+            data[5 + a] = axes[a];
+        }
+
+        g_hNSModelEnts.PushArray(data);
+    }
+
+    return g_hNSModelEnts;
+}
+
+// Model index of an entity's studio model, loaded on first use; < 0 = none or unusable.
+int EntityVisualModel(int entity)
+{
+    if (!HasEntProp(entity, Prop_Data, "m_ModelName"))
+    {
+        return -2;
+    }
+
+    char sModel[PLATFORM_MAX_PATH];
+    GetEntPropString(entity, Prop_Data, "m_ModelName", sModel, sizeof(sModel));
+
+    int len = strlen(sModel);
+    if (len < 5 || !StrEqual(sModel[len - 4], ".mdl", false))
+    {
+        return -2;
+    }
+
+    int model;
+    if (g_hNSEntModels.GetValue(sModel, model))
+    {
+        return model;
+    }
+
+    model = -2;
+
+    if (ModelBoneCount(sModel) == 1)
+    {
+        float     bounds[6];
+        ArrayList tris = LoadModelTriangles(sModel, bounds);
+
+        if (tris != null && gI_NSTriCount + tris.Length > NS_MAX_TOTAL_TRIS)
+        {
+            delete tris;
+        }
+
+        if (tris != null)
+        {
+            gI_NSTriCount += tris.Length;
+            model          = g_hNSModelTris.Push(tris);
+            g_hNSModelBounds.PushArray(bounds);
+        }
+    }
+
+    g_hNSEntModels.SetValue(sModel, model);
+    return model;
+}
+
+int ModelBoneCount(const char[] sModel)
+{
+    File mdl = OpenFile(sModel, "rb", true);
+    if (mdl == null)
+    {
+        return 0;
+    }
+
+    int id, bones;
+    mdl.ReadInt32(id);
+    mdl.Seek(156, SEEK_SET);
+    bool ok = mdl.ReadInt32(bones);
+    delete mdl;
+
+    return (ok && id == 0x54534449) ? bones : 0;
+}
+
+// Current placement of an entity: origin, axes (forward, left, up) and model scale.
+stock void EntityPlacement(int entity, float origin[3], float axes[9], float &scale)
+{
+    float angles[3], fwd[3], right[3], up[3];
+    GetEntPropVector(entity, Prop_Data, "m_vecAbsOrigin", origin);
+    GetEntPropVector(entity, Prop_Data, "m_angAbsRotation", angles);
+    GetAngleVectors(angles, fwd, right, up);
+
+    for (int a = 0; a < 3; a++)
+    {
+        axes[a]     = fwd[a];
+        axes[3 + a] = -right[a];
+        axes[6 + a] = up[a];
+    }
+
+    scale = 1.0;
+    if (HasEntProp(entity, Prop_Send, "m_flModelScale"))
+    {
+        scale = GetEntPropFloat(entity, Prop_Send, "m_flModelScale");
+        if (scale <= 0.0)
+        {
+            scale = 1.0;
+        }
+    }
+}
+
+// World -> model space of a ModelEntities() entry; scaled down by the model scale, so distances along a
+// ray stay in world units.
+stock void EntityToLocal(const any[] data, const float world[3], float local[3], bool point)
+{
+    float d[3];
+    for (int a = 0; a < 3; a++)
+    {
+        d[a] = point ? world[a] - view_as<float>(data[2 + a]) : world[a];
+    }
+
+    for (int a = 0; a < 3; a++)
+    {
+        local[a] = (d[0] * view_as<float>(data[5 + 3 * a]) + d[1] * view_as<float>(data[6 + 3 * a]) + d[2] * view_as<float>(data[7 + 3 * a])) / view_as<float>(data[14]);
+    }
+}
+
+// Distance along the eye ray to the visual surface of a ModelEntities() entry, or -1.0.
+stock float EntityRay(const any[] data, const float start[3], const float dir[3], float maxDist)
+{
+    // bounding sphere
+    float radius = data[18];
+    float cx    = view_as<float>(data[15]) - start[0];
+    float cy    = view_as<float>(data[16]) - start[1];
+    float cz    = view_as<float>(data[17]) - start[2];
+    float along = cx * dir[0] + cy * dir[1] + cz * dir[2];
+
+    if (along < -radius || along > maxDist + radius || cx * cx + cy * cy + cz * cz - along * along > radius * radius)
+    {
+        return -1.0;
+    }
+
+    float o[3], d[3];
+    EntityToLocal(data, start, o, true);
+    EntityToLocal(data, dir, d, false);
+
+    return NSRayModel(data[1], o, d, maxDist);
+}
+
+// Is pos on the visual surface of a ModelEntities() entry (closer than maxDist)? dir = projection direction.
+stock bool EntitySurface(const any[] data, const float pos[3], float &maxDist, float dir[3])
+{
+    float radius = view_as<float>(data[18]) + 1.0;
+    float cx     = pos[0] - view_as<float>(data[15]);
+    float cy     = pos[1] - view_as<float>(data[16]);
+    float cz     = pos[2] - view_as<float>(data[17]);
+
+    if (cx * cx + cy * cy + cz * cz > radius * radius)
+    {
+        return false;
+    }
+
+    float local[3], normal[3], dist, scale = data[14];
+    EntityToLocal(data, pos, local, true);
+
+    if (!NSModelSurface(data[1], local, maxDist / scale, dist, normal))
+    {
+        return false;
+    }
+
+    maxDist = dist * scale;
+
+    for (int a = 0; a < 3; a++)
+    {
+        dir[a] = -(normal[0] * view_as<float>(data[5 + a]) + normal[1] * view_as<float>(data[8 + a]) + normal[2] * view_as<float>(data[11 + a]));
+    }
+
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------
