@@ -3693,6 +3693,7 @@ void FreezeClient(int client)
 
 	SetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue", 0.0);
 	SetEntProp(client, Prop_Send, "m_nSolidType", SOLID_NONE);
+	SetEntityMoveType(client, MOVETYPE_NONE);
 
 	gB_IsClientForzen[client] = true;
 }
@@ -3713,7 +3714,8 @@ void UnFreezeClient(int client)
 	Call_PushCell(client);
 	Call_Finish();
 
-	SetEntProp(client, Prop_Data, "m_nSolidType", SOLID_BBOX);
+	SetEntProp(client, Prop_Send, "m_nSolidType", SOLID_BBOX);
+	SetEntityMoveType(client, MOVETYPE_WALK);
 	gB_IsClientForzen[client] = false;
 
 	UpdateLaggedMovement(client, true);
@@ -4596,31 +4598,33 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 	if(!bNoclip && bShouldApplyLimit && GetTimerStatus(client) == Timer_Running)
 	{
 		int iPrevGroundEntity = (gI_GroundEntity[client] != -1) ? EntRefToEntIndex(gI_GroundEntity[client]) : -1;
+		float fScale = 1.0;
 		if (bBlockBhop && !bBlockJump && iPrevGroundEntity == -1 && iGroundEntity != -1 && (buttons & IN_JUMP) > 0)
 		{	// block bhop
-			DumbSetVelocity(client, view_as<float>({0.0, 0.0, 0.0}));
+			fScale = (Shavit_GetStyleSettingFloat(gA_Timers[client].bsStyle, "runspeed") / fSpeedXY);
+			// DumbSetVelocity(client, view_as<float>({0.0, 0.0, 0.0}));
 		}
 		else if (bLimitSpeed || bReduceSpeed)
 		{
-			float fScale = (fLimit / fSpeedXY);
+			fScale = (fLimit / fSpeedXY);
 
-			if(fScale < 1.0)
+			// add a very low limit to stop prespeeding in an elegant way
+			// otherwise, make sure nothing weird is happening (such as sliding at ridiculous speeds, at zone enter)
+			if (bReduceSpeed)
 			{
-				// add a very low limit to stop prespeeding in an elegant way
-				// otherwise, make sure nothing weird is happening (such as sliding at ridiculous speeds, at zone enter)
-				if (bReduceSpeed)
-				{
-					fScale /= 3.0;
-				}
-
-				float zSpeed = fSpeed[2];
-				fSpeed[2] = 0.0;
-
-				ScaleVector(fSpeed, fScale);
-				fSpeed[2] = zSpeed;
-
-				DumbSetVelocity(client, fSpeed);
+				fScale /= 3.0;
 			}
+		}
+
+		if(fScale < 1.0)
+		{
+			float zSpeed = fSpeed[2];
+			fSpeed[2] = 0.0;
+
+			ScaleVector(fSpeed, fScale);
+			fSpeed[2] = zSpeed;
+
+			DumbSetVelocity(client, fSpeed);
 		}
 	}
 
