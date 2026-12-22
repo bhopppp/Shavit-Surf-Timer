@@ -135,6 +135,7 @@ int gI_MessageSettings[MAXPLAYERS + 1];
 Handle gH_StyleCookie = null;
 Handle gH_AutoBhopCookie = null;
 Handle gH_MessageCookie = null;
+Handle gH_NoclipSpeedCookie = null;
 Cookie gH_IHateMain = null;
 
 // late load
@@ -405,6 +406,7 @@ public void OnPluginStart()
 	//change noclip speed
 	RegConsoleCmd("sm_noclipspeed", Command_NoclipSpeed, "Change client's sv_noclipspeed to specific value");
 	RegConsoleCmd("sm_ns", Command_NoclipSpeed, "Change client's sv_noclipspeed to specific value");	
+	gH_NoclipSpeedCookie = RegClientCookie("shavit_noclipspeed", "Noclip speed cookie", CookieAccess_Protected);
 
 	//repeat command
 	RegConsoleCmd("sm_repeat", Command_ToggleRepeat, "Repeat client's timer to a stage or a bonus.");
@@ -1439,16 +1441,18 @@ public Action Command_NoclipSpeed(int client, int args)
 	char sCommand[8];
 	GetCmdArg(1, sCommand, 8);
 	float fNewNoclipSpeed = StringToFloat(sCommand);
-	float fOldNoclipSpeed = sv_noclipspeed.FloatValue;
-
-	if(fNewNoclipSpeed == fOldNoclipSpeed)
-	{
-		return Plugin_Handled;
-	}
+	float fOldNoclipSpeed = gF_NoclipSpeed[client];
 
 	if (fNewNoclipSpeed < 2.0 || fNewNoclipSpeed > 30.0)
 	{
 		Shavit_PrintToChat(client, "%T", "ArgumentsMissing", client, "sm_noclipspeed <value> (2-30)");
+		return Plugin_Handled;
+	}
+
+	SetClientCookie(client, gH_NoclipSpeedCookie, sCommand);
+
+	if(fNewNoclipSpeed == fOldNoclipSpeed)
+	{
 		return Plugin_Handled;
 	}
 
@@ -3747,6 +3751,20 @@ public void OnClientCookiesCached(int client)
 
 	gI_MessageSettings[client] = StringToInt(sMsgSettings);
 
+	char sNoclipSpeed[16];
+	GetClientCookie(client, gH_NoclipSpeedCookie, sNoclipSpeed, sizeof(sNoclipSpeed));
+
+	if(strlen(sNoclipSpeed) > 0)
+	{
+		float fNoclipSpeed = StringToFloat(sNoclipSpeed);
+
+		if(2.0 <= fNoclipSpeed <= 30.0)
+		{
+			gF_NoclipSpeed[client] = fNoclipSpeed;
+			sv_noclipspeed.ReplicateToClient(client, sNoclipSpeed);
+		}
+	}
+
 	int style = gI_DefaultStyle;
 
 	if(gB_StyleCookies && gH_StyleCookie != null)
@@ -4983,6 +5001,14 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
 	gI_LastStageZoneSpeedLimitFlag[client] = iStageZoneSpeedLimitFlags;
 
 	return Plugin_Continue;
+}
+
+public void Shavit_Bhopstats_OnTouchGround(int client)
+{
+	if (GetEntityMoveType(client) != MOVETYPE_NOCLIP)
+	{
+		gI_LastNoclipTick[client] = 0;
+	}
 }
 
 public void OnPlayerRunCmdPost(int client, int buttons, int impulse, const float vel[3], const float angles[3], int weapon, int subtype, int cmdnum, int tickcount, int seed, const int mouse[2])
