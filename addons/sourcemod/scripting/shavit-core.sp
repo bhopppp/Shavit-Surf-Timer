@@ -124,6 +124,10 @@ float gF_HijackedAngles[MAXPLAYERS+1][2];
 float gF_SmallestDist[MAXPLAYERS + 1];
 float gF_Origin[MAXPLAYERS + 1][2][3];
 float gF_Fraction[MAXPLAYERS + 1];
+int gI_OffsetTraceType[MAXPLAYERS + 1];
+int gI_OffsetTraceTrack[MAXPLAYERS + 1];
+int gI_OffsetTraceStage[MAXPLAYERS + 1];
+bool gB_OffsetTraceHit[MAXPLAYERS + 1];
 
 // client noclip speed
 float gF_NoclipSpeed[MAXPLAYERS + 1];
@@ -2410,19 +2414,24 @@ void CalculateRunTime(timer_snapshot_t s, bool stage, bool include_end_offset)
 
 	if (gCV_UseOffsets.BoolValue)
 	{
-		ticks += stage ? s.aStageStartInfo.fZoneOffset[Zone_Start]:s.fZoneOffset[Zone_Start];
+		int inc = stage ? s.aStageStartInfo.iZoneIncrement : s.iZoneIncrement;
+		float start_offset = stage ? s.aStageStartInfo.fZoneOffset[Zone_Start] : s.fZoneOffset[Zone_Start];
+
+		if (inc > 1 || include_end_offset)
+		{
+			ticks -= (1.0 - start_offset);
+		}
 
 		if (include_end_offset)
 		{
-			if(stage)
-			{
-				ticks -= (1.0 - s.aStageStartInfo.fZoneOffset[Zone_End]);
-			}
-			else
-			{
-				ticks -= (1.0 - s.fZoneOffset[Zone_End]);
-			}
+			float end_offset = stage ? s.aStageStartInfo.fZoneOffset[Zone_End] : s.fZoneOffset[Zone_End];
+			ticks -= (1.0 - end_offset);
 		}
+	}
+
+	if (ticks < 0.0)
+	{
+		ticks = 0.0;
 	}
 
 	s.fCurrentTime = ticks * GetTickInterval();
@@ -2525,16 +2534,21 @@ public int Native_FinishStage(Handle handler, int numParams)
 	int stage = GetNativeCell(3);
 	int timestamp = GetTime();
 
+	bool bSubStage = !gA_Timers[client].bOnlyStageMode && stage > 1;
+
 	if(gCV_UseOffsets.BoolValue)
 	{
-		CalculateTickIntervalOffset(client, Zone_End, !gA_Timers[client].bOnlyStageMode && stage > 1);
+		CalculateTickIntervalOffset(client, Zone_End, bSubStage, stage);
 
 		if(gCV_DebugOffsets.BoolValue)
 		{
 			char sOffsetMessage[100];
 			char sOffsetDistance[8];
-			FormatEx(sOffsetDistance, 8, "%.1f", gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_End]);
-			FormatEx(sOffsetMessage, sizeof(sOffsetMessage), "[END] %T %d", "DebugOffsets", client, gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_End], sOffsetDistance, gA_Timers[client].aStageStartInfo.iZoneIncrement);
+			float endOffset = bSubStage ? gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_End] : gA_Timers[client].fZoneOffset[Zone_End];
+			float endDist = bSubStage ? gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_End] : gA_Timers[client].fDistanceOffset[Zone_End];
+			int endInc = bSubStage ? gA_Timers[client].aStageStartInfo.iZoneIncrement : gA_Timers[client].iZoneIncrement;
+			FormatEx(sOffsetDistance, 8, "%.1f", endDist);
+			FormatEx(sOffsetMessage, sizeof(sOffsetMessage), "[END] %T %d", "DebugOffsets", client, endOffset, sOffsetDistance, endInc);
 			PrintToConsole(client, "%s", sOffsetMessage);
 			Shavit_StopChatSound();
 			Shavit_PrintToChat(client, "%s", sOffsetMessage);
@@ -2548,7 +2562,7 @@ public int Native_FinishStage(Handle handler, int numParams)
 	timer_snapshot_t end;
 	Shavit_SaveSnapshot(client, end, sizeof(end));
 
-	if(!gA_Timers[client].bOnlyStageMode && stage > 1)
+	if(bSubStage)
 	{
 		end.fCurrentTime -= end.aStageStartInfo.fStageStartTime;
 		end.iFullTicks -= end.aStageStartInfo.iFullTicks;
@@ -2561,7 +2575,7 @@ public int Native_FinishStage(Handle handler, int numParams)
 		end.fAvgVelocity = end.aStageStartInfo.fAvgVelocity;
 	}
 
-	CalculateRunTime(end, !end.bOnlyStageMode && stage > 1, true);
+	CalculateRunTime(end, bSubStage, true);
 
 	Action result = Plugin_Continue;
 	Call_StartForward(gH_Forwards_FinishStagePre);
@@ -3474,6 +3488,8 @@ void StartTimer(int client, int track, bool force)
 					gA_Timers[client].aStageStartInfo.iTotalMeasures = 0;
 					gA_Timers[client].aStageStartInfo.iZoneIncrement = 0;
 					gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_Start] = 0.0;
+					gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_End] = 0.0;
+					gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_Start] = 0.0;
 					gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_End] = 0.0;
 					gA_Timers[client].aStageStartInfo.iGoodGains = gA_Timers[client].iGoodGains;
 					gA_Timers[client].aStageStartInfo.fMaxVelocity = curVel;	
@@ -3594,6 +3610,10 @@ void StartStageTimer(int client, int track, int stage, bool force, bool first)
 				gA_Timers[client].aStageStartInfo.iGoodGains = gA_Timers[client].iGoodGains;
 				gA_Timers[client].aStageStartInfo.iTotalMeasures = gA_Timers[client].iTotalMeasures;
 				gA_Timers[client].aStageStartInfo.iZoneIncrement = 0;
+				gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_Start] = 0.0;
+				gA_Timers[client].aStageStartInfo.fZoneOffset[Zone_End] = 0.0;
+				gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_Start] = 0.0;
+				gA_Timers[client].aStageStartInfo.fDistanceOffset[Zone_End] = 0.0;
 				gA_Timers[client].aStageStartInfo.fMaxVelocity = curVel;	
 				gA_Timers[client].aStageStartInfo.fAvgVelocity = curVel;
 			}
@@ -4382,26 +4402,31 @@ public MRESReturn DHook_ProcessMovementPost(Handle hParams)
 
 
 // reference: https://github.com/momentum-mod/game/blob/5e2d1995ca7c599907980ee5b5da04d7b5474c61/mp/src/game/server/momentum/mom_timer.cpp#L388
-void CalculateTickIntervalOffset(int client, int zonetype, bool stage)
+void CalculateTickIntervalOffset(int client, int zonetype, bool stage, int finishStage = 0)
 {
 	float localOrigin[3];
 	GetEntPropVector(client, Prop_Send, "m_vecOrigin", localOrigin);
 	float maxs[3];
 	float mins[3];
-	float vel[3];
 	GetEntPropVector(client, Prop_Send, "m_vecMins", mins);
 	GetEntPropVector(client, Prop_Send, "m_vecMaxs", maxs);
-	GetEntPropVector(client, Prop_Data, "m_vecVelocity", vel);
 
 	gF_SmallestDist[client] = 0.0;
+	gF_Fraction[client] = 1.0;
+	gB_OffsetTraceHit[client] = false;
+	gI_OffsetTraceType[client] = zonetype;
+	gI_OffsetTraceTrack[client] = gA_Timers[client].iTimerTrack;
 
 	if (zonetype == Zone_Start)
 	{
+		bool bStageStart = stage || (gA_Timers[client].bOnlyStageMode && gA_Timers[client].iTimerTrack == Track_Main && gA_Timers[client].iLastStage > 1);
+		gI_OffsetTraceStage[client] = bStageStart ? gA_Timers[client].iLastStage : 0;
 									//now			before
 		TR_EnumerateEntitiesHull(localOrigin, gF_Origin[client][1], mins, maxs, PARTITION_TRIGGER_EDICTS, TREnumTrigger, client);
 	}
 	else
 	{
+		gI_OffsetTraceStage[client] = finishStage;
 		TR_EnumerateEntitiesHull(gF_Origin[client][0], localOrigin, mins, maxs, PARTITION_TRIGGER_EDICTS, TREnumTrigger, client);
 	}
 
@@ -4434,26 +4459,76 @@ bool TREnumTrigger(int entity, int client)
 		return true;
 	}
 
-	char classname[32];
-	GetEntityClassname(entity, classname, sizeof(classname));
-
-	//the entity is a zone
-	if(StrContains(classname, "trigger_multiple") > -1)
+	if (gB_Zones)
 	{
-		TR_ClipCurrentRayToEntity(MASK_ALL, entity);
+		int zoneid = Shavit_GetZoneID(entity);
 
-		float start[3];
-		TR_GetStartPosition(INVALID_HANDLE, start);
+		if (zoneid == -1 || Shavit_GetZoneTrack(zoneid) != gI_OffsetTraceTrack[client])
+		{
+			return true;
+		}
 
-		float end[3];
-		TR_GetEndPosition(end);
+		int ztype = Shavit_GetZoneType(zoneid);
+		int targetStage = gI_OffsetTraceStage[client];
+		bool match = false;
 
-		float distance = GetVectorDistance(start, end);
-		gF_SmallestDist[client] = distance;
-		gF_Fraction[client] = TR_GetFraction();
+		if (gI_OffsetTraceType[client] == Zone_Start)
+		{
+			if (targetStage > 1)
+			{
+				match = (ztype == Zone_Stage && Shavit_GetZoneData(zoneid) == targetStage);
+			}
+			else
+			{
+				match = (ztype == Zone_Start || (ztype == Zone_Stage && Shavit_GetZoneData(zoneid) == 1));
+			}
+		}
+		else if (targetStage > 0)
+		{
+			match = (ztype == Zone_End || (ztype == Zone_Stage && Shavit_GetZoneData(zoneid) == targetStage + 1));
+		}
+		else
+		{
+			match = (ztype == Zone_End);
+		}
 
-		return false;
+		if (!match)
+		{
+			return true;
+		}
 	}
+	else
+	{
+		char classname[32];
+		GetEntityClassname(entity, classname, sizeof(classname));
+
+		//the entity is a zone
+		if(StrContains(classname, "trigger_multiple") == -1)
+		{
+			return true;
+		}
+	}
+
+	TR_ClipCurrentRayToEntity(MASK_ALL, entity);
+
+	if (TR_DidHit())
+	{
+		float frac = TR_GetFraction();
+
+		if (!gB_OffsetTraceHit[client] || frac < gF_Fraction[client])
+		{
+			float start[3];
+			TR_GetStartPosition(INVALID_HANDLE, start);
+
+			float end[3];
+			TR_GetEndPosition(end);
+
+			gF_SmallestDist[client] = GetVectorDistance(start, end);
+			gF_Fraction[client] = frac;
+			gB_OffsetTraceHit[client] = true;
+		}
+	}
+
 	return true;
 }
 
